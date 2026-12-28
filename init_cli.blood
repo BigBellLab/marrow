@@ -441,6 +441,18 @@ pub fn marrow_cli() -> u8
             },
         }
     }
+    if cmd == "mcp" && hint.is_empty() && args.len() == 1 {
+        serve_global_mcp("")?
+        return 0u8
+    }
+    if cmd == "mcp-agent" && hint.is_empty() {
+        if args.len() != 2 || !simple_id(args[1]) {
+            std.sys.Stdio.write_err_bytes("Usage: marrow mcp-agent <actor-id> [--project <path|id>]\n")?
+            return 2u8
+        }
+        serve_global_mcp(args[1])?
+        return 0u8
+    }
     let short_cmds: Vec<str> = [
         "brief","refresh","view","mcp","mcp-agent","pack","owners","owner-check","rules",
         "symbols","calls","callers","references","trace","tests",

@@ -119,8 +119,8 @@ pub fn format_pre_write_hook(client: str, strict: bool, warning: str) -> str {
     }
     let enc = std.json.encode(warning)
     if client == "antigravity" {
-        let dec = if strict { "ask" } else { "allow" }
-        return "{\"decision\":\"$dec\",\"reason\":$enc}"
+        // Antigravity only surfaces `reason` on ask/deny (normal unflagged edits return silent allow above)
+        return "{\"decision\":\"ask\",\"reason\":$enc}"
     }
     if client == "cursor" {
         if strict {

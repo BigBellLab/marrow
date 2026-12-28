@@ -49,13 +49,26 @@ test "hook wire formatters emit exact client schemas for all four harnesses" {
 
     let agy_clean = format_pre_write_hook("antigravity", false, "")
     assert(agy_clean == "{\"decision\":\"allow\"}")
-    let agy_strict = format_pre_write_hook("antigravity", true, "lease held")
-    assert(agy_strict.contains("\"decision\":\"ask\"") && agy_strict.contains("lease held"))
+    let agy_warn = format_pre_write_hook("antigravity", false, "lease held")
+    assert(agy_warn.contains("\"decision\":\"ask\"") && agy_warn.contains("lease held"))
 
     // Post-edit NEVER overwrites tool results on Antigravity or Cursor
     assert(format_post_edit_hook("antigravity", "stale note") == "{}")
     assert(format_post_edit_hook("cursor", "stale note") == "{}")
     assert(format_post_edit_hook("codex", "stale note").contains("\"PostToolUse\""))
+}
+
+test "global MCP server accepts initialize, lists marrow_projects_v1, and parses per-call project arg" {
+    let c = Client { workspace: true, notes: true, records: true, submissions: true, global_mode: true }
+    let r1 = receive(mut c, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}")
+    assert(r1.direct.contains("\"Marrow\""))
+    let _ = receive(mut c, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+    let r2 = receive(mut c, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")
+    assert(r2.direct.contains("\"marrow_projects_v1\"") && r2.direct.contains("\"project\""))
+    let r3 = receive(mut c, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"marrow_workspace_v1\",\"arguments\":{\"project\":\"my-repo\",\"mode\":\"brief\"}}}")
+    assert(r3.mode == "brief" && r3.project_hint == "my-repo")
+    let r4 = receive(mut c, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"marrow_projects_v1\",\"arguments\":{\"mode\":\"list\"}}}")
+    assert(r4.mode == "projects-list")
 }
 
 test "merge_mcp_json preserves sibling servers, is idempotent, and rejects broken JSON" {
