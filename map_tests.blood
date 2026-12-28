@@ -20,14 +20,69 @@ test "architecture map builds capability nodes, directed call edges, hit-testing
     assert ans.results.len() == 2 && ans.results[0].topic == "Map"
     let tl = timeline_answer("Demo",tree,TreeDelta { project:"Demo",changes:[TreeChange { path:"src/rpc.ts",status:"edited",before:d1.clone(),after:d2.clone() }] },.None)
     assert tl.results.len() == 1 && tl.results[0].status == "edited"
-    // Verify topological tiering & focus neighborhood solver
+    // Verify pure dependency-graph topological tiering & focus neighborhood solver
     let rpc_idx = if m.nodes[0].capability == "rpc" { 0u64 } else { 1u64 }
     let rec_idx = 1u64 - rpc_idx
-    assert m.nodes[rpc_idx].tier == 3 && m.nodes[rec_idx].tier == 1
+    assert m.nodes[rpc_idx].tier == 3 && m.nodes[rec_idx].tier == 0
     let fg = focus_neighbors(m,rec_idx)
     assert fg.callers.len() == 1 && fg.callers[0].node_idx == rpc_idx && fg.callees.is_empty()
     // Verify force-directed Galaxy coordinates, shattered symbol moons, and symbol-to-symbol edges
     assert m.satellites.len() >= 2 && m.sym_edges.len() >= 1
     assert m.nodes[0].gr >= 3.0 && m.nodes[1].gr >= 3.0
     assert m.nodes[0].gx != m.nodes[1].gx || m.nodes[0].gy != m.nodes[1].gy
+}
+
+test "assign_graph_tiers layers a web browser engine cleanly with zero domain keywords" {
+    // Browser pipeline: browser -> compositor -> paint -> layout -> dom -> (html, css) -> allocator
+    let nodes: Vec<MapNode> = [
+        MapNode { id:"0",capability:"allocator",path:"src/allocator.rs",status:"canonical",symbols:8,incoming:2,outgoing:0 },
+        MapNode { id:"1",capability:"html",path:"src/html.rs",status:"canonical",symbols:12,incoming:1,outgoing:1 },
+        MapNode { id:"2",capability:"css",path:"src/css.rs",status:"canonical",symbols:10,incoming:2,outgoing:1 },
+        MapNode { id:"3",capability:"dom",path:"src/dom.rs",status:"canonical",symbols:16,incoming:2,outgoing:2 },
+        MapNode { id:"4",capability:"layout",path:"src/layout.rs",status:"canonical",symbols:14,incoming:1,outgoing:2 },
+        MapNode { id:"5",capability:"paint",path:"src/paint.rs",status:"canonical",symbols:11,incoming:1,outgoing:1 },
+        MapNode { id:"6",capability:"compositor",path:"src/compositor.rs",status:"canonical",symbols:9,incoming:1,outgoing:1 },
+        MapNode { id:"7",capability:"browser",path:"src/browser.rs",status:"canonical",symbols:7,incoming:0,outgoing:2 },
+    ]
+    let edges: Vec<MapEdge> = [
+        MapEdge { from:1,to:0,weight:4 }, // html -> allocator
+        MapEdge { from:2,to:0,weight:3 }, // css -> allocator
+        MapEdge { from:3,to:1,weight:5 }, // dom -> html
+        MapEdge { from:3,to:2,weight:4 }, // dom -> css
+        MapEdge { from:4,to:3,weight:6 }, // layout -> dom
+        MapEdge { from:4,to:2,weight:3 }, // layout -> css
+        MapEdge { from:5,to:4,weight:5 }, // paint -> layout
+        MapEdge { from:6,to:5,weight:4 }, // compositor -> paint
+        MapEdge { from:7,to:6,weight:3 }, // browser -> compositor
+        MapEdge { from:7,to:3,weight:2 }, // browser -> dom
+    ]
+    assign_graph_tiers(mut nodes, edges)
+    assert nodes[0].tier == 0 // allocator = CORE
+    assert nodes[1].tier == 1 && nodes[2].tier == 1 && nodes[3].tier == 1 // html, css, dom = SUBSYSTEMS
+    assert nodes[4].tier == 2 && nodes[5].tier == 2 && nodes[6].tier == 2 // layout, paint, compositor = PIPELINE
+    assert nodes[7].tier == 3 // browser = ENTRYPOINTS
+}
+
+test "assign_graph_tiers handles mutual cycles and isolated docs workspaces cleanly" {
+    // Cyclic graph: app -> (a <-> b) -> core, plus isolated readme
+    let nodes: Vec<MapNode> = [
+        MapNode { id:"0",capability:"math",path:"src/math.rs",status:"canonical",symbols:10,incoming:2,outgoing:0 },
+        MapNode { id:"1",capability:"physics",path:"src/physics.rs",status:"canonical",symbols:12,incoming:2,outgoing:2 },
+        MapNode { id:"2",capability:"scene",path:"src/scene.rs",status:"canonical",symbols:12,incoming:1,outgoing:2 },
+        MapNode { id:"3",capability:"loop",path:"src/loop.rs",status:"canonical",symbols:5,incoming:0,outgoing:1 },
+        MapNode { id:"4",capability:"notes",path:"docs/notes.md",status:"canonical",symbols:0,incoming:0,outgoing:0 },
+    ]
+    let edges: Vec<MapEdge> = [
+        MapEdge { from:1,to:0,weight:3 }, // physics -> math
+        MapEdge { from:2,to:0,weight:2 }, // scene -> math
+        MapEdge { from:1,to:2,weight:2 }, // physics <-> scene cycle
+        MapEdge { from:2,to:1,weight:2 },
+        MapEdge { from:3,to:1,weight:4 }, // loop -> physics
+    ]
+    assign_graph_tiers(mut nodes, edges)
+    assert nodes[0].tier == 0 // math = CORE
+    assert nodes[3].tier == 3 // loop = ENTRYPOINTS
+    assert nodes[4].tier == 0 // isolated = CORE
+    assert nodes[1].tier >= 1 && nodes[1].tier <= 2
+    assert nodes[2].tier >= 1 && nodes[2].tier <= 2
 }
