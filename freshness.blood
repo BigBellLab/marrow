@@ -1,0 +1,47 @@
+namespace marrow
+
+priv fn digest_bytes(body: str) -> str needs { FileReader } fails { Problem } {
+    let hex = std.bytes.Bytes.zeroed(64)
+    if FileReader.sum(body,mut hex.slice_mut(0,64)) != 1 { fail Problem.Incomplete }
+    let hash = hex.into_str() ?? ""
+    if !identifier(hash,64) { fail Problem.Incomplete }
+    hash
+}
+
+// The comparison uses the saved parent and no clock. Never issue a new
+// revision or change the store when serving an agent's read.
+priv fn read_layer(saved: Observed, patch: Layer, stamp: str) -> Observed fails { Problem } {
+    let prior = saved.index
+    if prior.number == 0 || !identifier(prior.head,64) || saved.checked || patch.observed != 0 ||
+        prior.tree.root != patch.root || prior.tree.project != patch.project ||
+        prior.head != patch.parent || prior.number+1 != patch.number || patch.schema != 1 { fail Problem.BadHeader }
+    if !needs_commit(patch,prior) {
+        if stamp != "" { fail Problem.BadHeader }
+        return Observed { index:prior.clone(),pending:saved.pending,checked:true }
+    }
+    let next = advance(prior,patch,stamp)?
+    next.number = prior.number
+    next.head = prior.head.clone()
+    next.observed = prior.observed
+    Observed { index:move next,pending:saved.pending,checked:true,preview:stamp.clone() }
+}
+
+priv fn current_observation(scope: Workspace) -> Observed needs { Folder,FileReader,std.sys.Fs } fails { Problem } {
+    let saved = latest_index(scope)?
+    let current = inspect_tree(scope.source,scope.project)?
+    if root_token(scope.source)? != saved.index.tree.root { fail Problem.InvalidLink }
+    let patch = make_layer(saved.index,current,0)?
+    if !needs_commit(patch,saved.index) { return read_layer(saved,patch,"")? }
+    let stamp = digest_bytes(std.json.encode(patch))?
+    read_layer(saved,patch,stamp)?
+}
+
+priv fn live_revision(data: Observed) -> str {
+    "Live ${data.preview}   /   since revision ${data.index.number}   /   ${data.index.head}"
+}
+
+priv fn read_notice(data: Observed) -> str {
+    if data.preview != "" { return "Live differences from the saved revision. Nothing was written. A scan cannot establish runtime behavior." }
+    if data.checked { return "Current observations match the saved revision. Changes refer to the last saved update. A scan cannot establish runtime behavior." }
+    "Last committed observations. A scan cannot establish runtime behavior. Refresh after offline edits."
+}

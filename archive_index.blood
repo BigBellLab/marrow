@@ -1,0 +1,168 @@
+namespace marrow
+
+pub struct Workspace {
+    pub project: str
+    pub source: str
+    pub store: str
+    pub limit: u64
+}
+
+pub struct Observed {
+    pub index: ReadIndex
+    pub pending: u64 = 0
+    pub appended: u64 = 0
+    pub examined: u64 = 0
+    pub verified: u64 = 0
+    pub checked: bool = false
+    pub preview: str = ""
+}
+
+priv fn separate_scope(s: Workspace) -> bool {
+    let src = canonical_name(normalize_slashes(s.source))
+    let state = canonical_name(normalize_slashes(s.store))
+    if !scan_root_valid(s.source) || !simple_id(s.project) ||
+       !marrow_store_path(s.store,".marrow-index") ||
+       src.contains("/.marrow/") || src.contains("/marrow-stores/") ||
+       state.starts_with("$src/") || src.starts_with("$state/") || state == src { return false }
+    true
+}
+
+priv fn root_token(path: str) -> str needs { Folder } fails { Problem } {
+    let id: [u64;2] = [0,0]
+    let token = Folder.pin(path,mut id)
+    if token == 0 { fail Problem.Incomplete }
+    if Folder.release(token) == 0 { fail Problem.Incomplete }
+    "${id[0]}-${id[1]}"
+}
+
+priv fn part_number(name: str) -> u64 fails { Problem } {
+    let split = name.split("-")
+    if split.len() != 2 { fail Problem.BadRecord }
+    let n = std.num.parse_u64(split[0]) ?? 0
+    let right = split[1].split(".")
+    if n == 0 || split[0] != "$n" || right.len() != 2 || right[1] != "marrow" ||
+       !identifier(right[0],64) { fail Problem.BadRecord }
+    n
+}
+
+priv fn read_part(folder: str, name: str, limit: u64) -> str needs { FileReader } fails { Problem } {
+    let empty = std.bytes.Bytes.new()
+    let bytes: [u64;2] = [limit,0]
+    let hash = std.bytes.Bytes.zeroed(64)
+    if FileReader.read("$folder/$name",mut empty.slice_mut(0,0),mut hash.slice_mut(0,64),mut bytes) != 0 || bytes[0] == 0 {
+        fail Problem.Incomplete
+    }
+    let data = std.bytes.Bytes.zeroed(bytes[0])
+    let actual: Option<Fingerprint> = try file_status(folder,name,mut data,bytes[0])
+    let .Some(record) = actual else { fail Problem.Incomplete }
+    if !name.ends_with("-${record.current}.marrow") { fail Problem.InvalidLink }
+    data.into_str() ?? ""
+}
+
+priv fn load_layer(s: Workspace, name: str) -> Layer needs { FileReader } fails { Problem } {
+    let body = read_part(s.store,name,s.limit)?
+    let tx: Option<Layer> = try std.json.decode<Layer>(body)
+    let .Some(result) = tx else { fail Problem.BadRecord }
+    result
+}
+
+priv struct PartList {
+    ordered: Map<u64,str> = Map.new()
+    pending: u64 = 0
+}
+
+priv fn parts_in(folder: str) -> PartList needs { std.sys.Fs } fails { Problem } {
+    let files: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(folder)
+    let .Some(entries) = files else { fail Problem.Incomplete }
+    let state = PartList {}
+    for item in entries {
+        if !(item.kind is .File) { fail Problem.BadRecord }
+        let name = item.name
+        if name == "writer.lock" { continue }
+        if name.starts_with("pending-") && name.ends_with(".part") { state.pending += 1; continue }
+        let n = part_number(name)?
+        if state.ordered.contains(n) { fail Problem.Duplicate }
+        state.ordered.insert(n,name.clone())
+    }
+    state
+}
+
+priv fn restore_index(s: Workspace, root: str) -> Observed needs { FileReader, std.sys.Fs } fails { Problem } {
+    let list = parts_in(s.store)?
+    let state = Observed { index:empty_index(s.project,root),pending:list.pending }
+    for pos in 0..list.ordered.len() {
+        let .Some(name) = list.ordered.lookup(pos+1) else { fail Problem.InvalidLink }
+        let tx = load_layer(s,name)?
+        let h = name.split("-")[1].split(".")[0].clone()
+        state.index = advance(state.index,tx,h)?
+    }
+    state
+}
+
+priv fn unpin_directory(token: u64) needs { Folder } {
+    let _ = Folder.release(token)
+}
+
+pub fn latest_index(s: Workspace) -> Observed needs { Folder, FileReader, std.sys.Fs } fails { Problem } {
+    if !separate_scope(s) { fail Problem.InvalidLink }
+    let id: [u64;2] = [0,0]
+    let token = Folder.pin(s.store,mut id)
+    if token == 0 { fail Problem.Incomplete }
+    defer unpin_directory(token)
+    let result = restore_index(s,root_token(s.source)?)?
+    if result.index.number == 0 { fail Problem.Incomplete }
+    result
+}
+
+priv fn commit_tree(s: Workspace, mut state: Observed, tree: Tree, pin: u64, owner: u64, interrupt: bool)
+    needs { FileReader, IndexDisk } fails { Problem } {
+    let tx = make_layer(state.index,tree,IndexDisk.clock())?
+    if !needs_commit(tx,state.index) { return }
+    let body = std.json.encode(tx)
+    if body.len() > s.limit { fail Problem.Incomplete }
+    let hash = digest_bytes(body)?
+    let next = advance(state.index,tx,hash)?
+    let outcome = IndexDisk.publish(pin,owner,tx.number,body,hash,s.limit,6000000000,if interrupt { 1 } else { 0 })
+    if outcome != 1 { fail Problem.Incomplete }
+    state.appended = body.len()
+    state.index = move next
+}
+
+priv fn update_index(s: Workspace, interrupt: bool, dirty: Set<str>, previous: str, mut folders: Vec<str>) -> Observed
+    needs { Folder, FileReader, IndexDisk, std.sys.Fs } fails { Problem } {
+    if !separate_scope(s) { fail Problem.InvalidLink }
+    let root = root_token(s.source)?
+    let id: [u64;2] = [0,0]
+    let pin = Folder.pin(s.store,mut id)
+    if pin == 0 { fail Problem.Incomplete }
+    defer unpin_directory(pin)
+    let owner = IndexDisk.own(pin)
+    if owner == 0 { fail Problem.Duplicate }
+    defer IndexDisk.leave(owner)
+    let state = restore_index(s,root)?
+    let sweep = previous == "" || state.index.head != previous
+    let names = tree_index(state.index.tree)?
+    let plan = ScanContext { base:state.index.tree.clone(),names:move names.names,dirty:dirty.clone(),sweep:sweep }
+    let tree = survey(s.source,s.project,mut plan,mut folders)?
+    if root_token(s.source)? != root { fail Problem.InvalidLink }
+    state.examined = plan.examined
+    commit_tree(s,mut state,tree,pin,owner,interrupt)?
+    state.verified = IndexDisk.clock()
+    state
+}
+
+pub fn sync_index(s: Workspace, interrupt: bool) -> Observed
+    needs { Folder, FileReader, IndexDisk, std.sys.Fs } fails { Problem } {
+    let pending: Vec<str> = []
+    update_index(s,interrupt,Set.new(),"",mut pending)?
+}
+
+test "scope rejects nested storage and ambiguous sequences" {
+    let s = Workspace { project:"Demo",source:"C:/Users/Developer/Documents/App",store:"C:/Users/Developer/AppData/Local/Marrow/stores/a.marrow-index",limit:100000 }
+    assert separate_scope(s)
+    s.source = "C:/Users/Developer/Documents"
+    s.store = "C:/Users/Developer/Documents/Marrow/stores/a.marrow-index"
+    assert !separate_scope(s)
+    let invalid: Option<u64> = try part_number("01-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.marrow")
+    assert invalid.is_none()
+}

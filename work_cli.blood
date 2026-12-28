@@ -1,0 +1,197 @@
+namespace marrow
+
+priv fn work_command(a: Vec<str>) -> str
+    needs { Window, Folder, FileReader, IndexDisk, std.sys.Fs, std.sys.Stdio }
+    fails { Problem, std.json.Bad, std.Malformed, std.sys.IoError } {
+    if a.len() < 6 { fail Problem.UnknownCommand }
+    let size = std.num.parse_u64(a[4]) ?? 0
+    if size == 0 { fail Problem.BadHeader }
+    let scope = Workspace { source:a[1].replace("\\","/"),project:a[2].clone(),
+        store:a[3].replace("\\","/"),limit:size }
+    if !separate_scope(scope) { fail Problem.InvalidLink }
+    let n = a.len()
+    let project = LocalProject { root:"",journal:"",pin:"",workspace:.Some(scope.clone()) }
+    if n >= 10 && a[n-4] == "--notes" {
+        project.root = a[n-3].replace("\\","/")
+        project.journal = a[n-2].clone()
+        project.pin = a[n-1].clone()
+        let j = read_seed(project)?
+        if j.project != scope.project { fail Problem.BadHeader }
+        n -= 4
+    }
+    if n >= 9 && a[n-3] == "--records" {
+        project.records = a[n-2].replace("\\","/")
+        project.allowance = std.num.parse_u64(a[n-1]) ?? 0
+        if project.journal == "" { project.root = scope.source.clone() }
+        let _ = record_prefix(project)?
+        n -= 3
+        if n >= 8 && a[n-2] == "--anchor" {
+            if !identifier(a[n-1],64) { fail Problem.BadHeader }
+            project.anchor = a[n-1].clone()
+            n -= 2
+        }
+        if n >= 8 && a[n-2] == "--reviewer" {
+            if !simple_id(a[n-1]) { fail Problem.BadHeader }
+            project.reviewer = a[n-1].clone()
+            n -= 2
+        }
+    }
+    if n >= 8 && a[n-2] == "--start" {
+        if !one_of(a[n-1],["notes","files","code","inbox","map","dashboard","timeline"]) { fail Problem.BadHeader }
+        project.start_view = a[n-1].clone()
+        n -= 2
+    }
+    let mode = a[5]
+    if (n == 6 || n == 7) && mode == "facts" {
+        let filter = if n == 7 { a[6].clone() } else { "" }
+        return std.json.encode(read_fact_book(scope,filter)?)
+    }
+    if n == 6 && mode == "sessions" {
+        return std.json.encode(read_session_board(scope,IndexDisk.clock())?)
+    }
+    if (n == 9 || n == 10) && mode == "record-test" {
+        let code = std.num.parse_i64(a[7]) ?? -1
+        let paths = if n == 10 { parse_lease_paths(a[9])? } else { [] }
+        return std.json.encode(record_test_fact(scope,TestRunSpec { status:a[6].clone(),exit_code:code,command:a[8].clone(),paths:move paths })?)
+    }
+    if (n == 9 || n == 10) && mode == "checkin" {
+        let paths = if n == 10 { parse_lease_paths(a[9])? } else { [] }
+        let ev = SessionEvent { project:scope.project.clone(),root:"",number:0,parent:"",action:"checkin",
+            session_id:a[6].clone(),harness:a[7].clone(),goal:a[8].clone(),paths:move paths,at:0 }
+        return std.json.encode(publish_session_event(scope,mut ev)?)
+    }
+    if (n == 8 || n == 9) && mode == "checkout" {
+        let note = if n == 9 { a[8].clone() } else { "" }
+        let ev = SessionEvent { project:scope.project.clone(),root:"",number:0,parent:"",action:"checkout",
+            session_id:a[6].clone(),harness:a[7].clone(),handoff:move note,at:0 }
+        return std.json.encode(publish_session_event(scope,mut ev)?)
+    }
+    if (n == 6 || n == 7) && mode == "owners" {
+        let q = if n == 7 { a[6].clone() } else { "" }
+        let obs = current_observation(scope)?
+        let transient = CodeSession {}
+        let graph = linked_code(scope.source,obs.index,mut transient)?
+        return std.json.encode(build_owner_report(scope.project,obs.index.tree,graph,q))
+    }
+    if n == 7 && mode == "owner-check" {
+        let obs = current_observation(scope)?
+        let transient = CodeSession {}
+        let graph = linked_code(scope.source,obs.index,mut transient)?
+        return std.json.encode(check_proposed_owner(scope.project,obs.index.tree,graph,a[6])?)
+    }
+    if n == 7 && mode == "pack" {
+        let obs = current_observation(scope)?
+        let transient = CodeSession {}
+        let graph = linked_code(scope.source,obs.index,mut transient)?
+        let notes: Option<Answer> = if has_notes(project) { try ask_project(project,"resume","") } else { .None }
+        let hist: Option<Vec<DietTelemetry>> = try read_diet_history(scope)
+        return std.json.encode(build_task_pack(scope.project,obs.index.tree,graph,notes,hist ?? [],a[6])?)
+    }
+    if n == 6 && mode == "rules" {
+        let j: Option<Journal> = if has_notes(project) { try read_grant(project) } else { .None }
+        let fb: Option<FactBook> = try read_fact_book(scope,"")
+        return std.json.encode(distill_rules(scope.project,j,fb))
+    }
+    if n == 9 && mode == "record-diet" {
+        let fetched = parse_lease_paths(a[7])?
+        let used = parse_lease_paths(a[8])?
+        return std.json.encode(append_diet_telemetry(scope,a[6],fetched,used)?)
+    }
+    if project.records != "" {
+        if n == 6 && (mode == "inbox" || mode == "audit") {
+            return std.json.encode(inbox(project,mode == "audit")?)
+        }
+        if n == 7 && mode == "receipt" {
+            return std.json.encode(lookup_receipt(project,a[6])?)
+        }
+        if n == 7 && mode == "reverse-preview" {
+            return std.json.encode(preview_reversal(project,a[6],"")?)
+        }
+        if n == 8 && mode == "reverse-preview" {
+            return std.json.encode(preview_reversal(project,a[6],a[7])?)
+        }
+        if n == 7 && mode == "mcp-propose" {
+            if !simple_id(a[6]) { fail Problem.InvalidLink }
+            project.proposer = a[6].clone()
+            serve_project(project)?
+            return ""
+        }
+        if n == 7 && mode == "propose" {
+            let raw = std.sys.Stdio.read_all_bytes(project.allowance)?
+            let draft = parse_draft(raw.into_str()?)?
+            return std.json.encode(publish_record(project,RecordAction { action:"propose",actor:a[6].clone(),draft:.Some(move draft) })?)
+        }
+        if n == 9 && (mode == "accept" || mode == "reject" || mode == "reverse") {
+            let change = RecordAction { action:mode.clone(),actor:a[6].clone(),target:a[7].clone(),reason:a[8].clone() }
+            return std.json.encode(publish_record(project,change)?)
+        }
+        if (n == 6 || n == 7) && mode == "export" {
+            let filter = if n == 7 { a[6].clone() } else { "" }
+            return std.json.encode(export_project(project,filter)?)
+        }
+        if n == 6 && mode == "import-check" {
+            let raw = std.sys.Stdio.read_all_bytes(project.allowance)?
+            return std.json.encode(import_bundle(project,raw.into_str()?,"",false)?)
+        }
+        if n == 7 && mode == "import" {
+            let raw = std.sys.Stdio.read_all_bytes(project.allowance)?
+            return std.json.encode(import_bundle(project,raw.into_str()?,a[6],true)?)
+        }
+    }
+    if project.records == "" && has_notes(project) && (n == 6 || n == 7) && mode == "export" {
+        let filter = if n == 7 { a[6].clone() } else { "" }
+        return std.json.encode(export_project(project,filter)?)
+    }
+    if n > 7 || (n > 6 && !code_mode(mode) && !one_of(mode,["files","changes","gaps","resume","history","review","evidence","impact"])) {
+        fail Problem.UnknownCommand
+    }
+    let query = if n == 7 { a[6].clone() } else { "" }
+    if mode == "refresh" {
+        let status = sync_index(scope,false)?
+        let captured = auto_capture_refresh(project,scope,status)
+        return "{\"revision\":${status.index.number},\"head\":\"${status.index.head}\",\"examined\":${status.examined},\"pending\":${status.pending},\"appended\":${status.appended},\"verifiedMs\":${status.verified},\"factsCaptured\":$captured}"
+    }
+    if mode == "view" {
+        if project.records != "" && project.reviewer == "" { project.reviewer = "owner" }
+        let _ = notebook(project)?
+        return ""
+    }
+    if mode == "mcp" { serve_project(project)?; return "" }
+    if mode == "inventory" {
+        let status = latest_index(scope)?
+        return std.json.encode(status.index.tree)
+    }
+    if mode == "diff" {
+        let status = latest_index(scope)?
+        return std.json.encode(status.index.delta)
+    }
+    std.json.encode(ask_project(project,mode,query)?)
+}
+
+pub fn workspace_cli(a: Vec<str>) -> u8
+    needs { Window, Folder, FileReader, IndexDisk, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    try {
+        let reply = if a[0] == "connect" { work_command(connect_profile(a)?)? } else { work_command(a)? }
+        if reply != "" { std.sys.Stdio.write_out("$reply\n")? }
+        0u8
+    } catch {
+        std.sys.IoError { path,kind } => fail std.sys.IoError { path,kind },
+        Problem.UnknownCommand => {
+            std.sys.Stdio.write_err_bytes("workspace <folder> <project> <private index folder> <byte allowance> refresh|view|brief|coverage|changes|files|gaps|symbols|calls|callers|trace|tests|references|inventory|diff|mcp [query] [--notes <root> <journal> <SHA-256>]\n")?
+            std.sys.Stdio.write_err_bytes("Records operations include inbox, audit, receipt <id|hash>, reverse-preview <id> [reason], reverse <reviewer> <id> <reason>, export [topics], import-check, import <actor>, propose <actor>, mcp-propose <actor>, accept|reject <reviewer> <proposal digest> <reason>. Append [--anchor <digest>] --records <private folder> <bytes> before optional --notes. Propose and import read JSON on stdin.\n")?
+            2u8
+        },
+        Problem.Duplicate => {
+            std.sys.Stdio.write_err_bytes("Writer busy or duplicate record. Check the latest revision and inbox before retrying.\n")?
+            3u8
+        },
+        Problem.InvalidLink => {
+            std.sys.Stdio.write_err_bytes("Check the approved project, reference, record base and reviewer. Read the current inbox before retrying.\n")?
+            4u8
+        },
+        _ => {
+            std.sys.Stdio.write_err_bytes("Workspace operation refused. Verify scope, storage, access and index history. Run refresh before reading a new index.\n")?
+            1u8
+        },
+    }
+}

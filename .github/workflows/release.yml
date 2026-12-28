@@ -1,0 +1,120 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  BLOOD_VERSION: "0.0.25"
+
+jobs:
+  build:
+    name: Build Release (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: windows-x86_64
+            archive: zip
+          - os: macos-15
+            target: macos-arm64
+            archive: tar.gz
+          - os: ubuntu-latest
+            target: linux-x86_64
+            archive: tar.gz
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install OpenSSL headers (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev clang
+
+      - name: Install BLOOD toolchain (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/blood-install.sh
+          BLOOD_VERSION="${BLOOD_VERSION}" sh /tmp/blood-install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Install BLOOD toolchain (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Invoke-WebRequest -UseBasicParsing https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1 -OutFile "$env:TEMP\blood-install.ps1"
+          & "$env:TEMP\blood-install.ps1"
+          "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Verify checks & tests
+        run: |
+          blood check --no-color
+          blood lint --no-color
+          blood test --engine vm --no-color
+
+      - name: Package Unix tarball
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${GITHUB_REF_NAME#v}"
+          STAGE="release-stage/marrow-${VER}-${{ matrix.target }}"
+          mkdir -p "$STAGE" release-artifacts
+          blood build marrow.cli.main --release -o "$STAGE/marrow"
+          cp LICENSE README.md "$STAGE/"
+          cp -r skills "$STAGE/"
+          tar -C release-stage -czf "release-artifacts/marrow-${VER}-${{ matrix.target }}.tar.gz" "marrow-${VER}-${{ matrix.target }}"
+
+      - name: Package Windows ZIP
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = $env:GITHUB_REF_NAME.TrimStart('v')
+          $stage = "release-stage\marrow-$ver-${{ matrix.target }}"
+          New-Item -ItemType Directory -Force -Path $stage, release-artifacts | Out-Null
+          blood build marrow.cli.main --release -o "$stage\marrow.exe"
+          Copy-Item LICENSE, README.md $stage
+          Copy-Item -Recurse skills "$stage\skills"
+          Compress-Archive -Path $stage -DestinationPath "release-artifacts\marrow-$ver-${{ matrix.target }}.zip" -Force
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: marrow-${{ matrix.target }}
+          path: release-artifacts/*
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: artifacts
+        run: |
+          sha256sum marrow-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            artifacts/marrow-*
+            artifacts/SHA256SUMS.txt

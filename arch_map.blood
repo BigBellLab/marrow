@@ -1,0 +1,311 @@
+namespace marrow
+
+// Dual-Hero Spatial Architecture & Capability Map, Private Dev Dashboard,
+// and Timeline/Comparison engine (Dual-Hero UI).
+// All spatial layout math, edge routing, hit testing, and accessible list
+// projections live in pure BLOOD and render natively via Win32 primitives.
+
+@derive(std.Json)
+pub struct MapNode {
+    pub id: str
+    pub capability: str
+    pub path: str
+    pub status: str
+    pub symbols: u64
+    pub incoming: u64 = 0
+    pub outgoing: u64 = 0
+    pub tests: u64 = 0
+    pub peers: u64 = 0
+    pub wx: i64 = 0
+    pub wy: i64 = 0
+}
+
+@derive(Copy, std.Json)
+pub struct MapEdge {
+    pub from: u64
+    pub to: u64
+    pub weight: u64
+}
+
+@derive(std.Json)
+pub struct ArchMap {
+    pub project: str
+    pub nodes: Vec<MapNode> = []
+    pub edges: Vec<MapEdge> = []
+    pub total_capabilities: u64 = 0
+    pub overlap_risks: u64 = 0
+}
+
+@derive(std.Json)
+pub struct DashboardStats {
+    pub project: str
+    pub revision: str
+    pub files_source: u64 = 0
+    pub files_gaps: u64 = 0
+    pub symbols_total: u64 = 0
+    pub capabilities_total: u64 = 0
+    pub overlap_risks: u64 = 0
+    pub notes_active: u64 = 0
+    pub notes_review: u64 = 0
+    pub inbox_pending: u64 = 0
+    pub interrupted_writes: u64 = 0
+    pub git_label: str = "No Git repo"
+    pub last_test: str = "No test run recorded"
+    pub sessions_active: u64 = 0
+    pub lease_conflicts: u64 = 0
+    pub last_handoff: str = "None"
+    pub rules_proposed: u64 = 0
+    pub rules_retire: u64 = 0
+    pub diet_precision: u64 = 100
+}
+
+pub fn build_arch_map(project: str, tree: Tree, graph: CodeGraph) -> ArchMap {
+    let report = build_owner_report(project,tree,graph,"")
+    let file_to_cap: Map<str,u64> = Map.new()
+    let nodes: Vec<MapNode> = []
+    let cap_limit = std.num.min(48u64,report.owners.len())
+    let cols = if cap_limit <= 4 { 2u64 } else if cap_limit <= 9 { 3u64 } else if cap_limit <= 20 { 4u64 } else { 6u64 }
+    for i in 0..cap_limit {
+        let o = report.owners[i]
+        let col = i % cols
+        let row = i / cols
+        let wx = 32 + (col.to_i64() * 218)
+        let wy = 28 + (row.to_i64() * 98)
+        file_to_cap.insert(o.canonical_path.clone(),i)
+        for p in o.peers { file_to_cap.insert(p.clone(),i) }
+        nodes.push(MapNode { id:"cap-${o.capability}",capability:o.capability.clone(),path:o.canonical_path.clone(),
+            status:o.status.clone(),symbols:o.symbol_count,peers:o.peers.len(),wx:wx,wy:wy })
+    }
+    let edge_weights: Map<str,u64> = Map.new()
+    let edge_keys: Vec<str> = []
+    let edge_from: Map<str,u64> = Map.new()
+    let edge_to: Map<str,u64> = Map.new()
+    for sp in graph.spots {
+        let from_opt = file_to_cap.lookup(sp.file)
+        for e in sp.outgoing {
+            let target = graph.spots[e.to]
+            let to_opt = file_to_cap.lookup(target.file)
+            if sp.kind == "test" || is_test_path(sp.file) {
+                if to_opt is .Some(ti) { nodes[ti].tests += 1 }
+                continue
+            }
+            if from_opt is .Some(fi) {
+                if to_opt is .Some(ti) {
+                    if fi == ti { continue }
+                    let key = "$fi->$ti"
+                    if !edge_weights.contains(key) {
+                        edge_keys.push(key.clone())
+                        edge_from.insert(key.clone(),fi)
+                        edge_to.insert(key.clone(),ti)
+                    }
+                    edge_weights.insert(key.clone(),(edge_weights.lookup(key) ?? 0u64) + 1)
+                }
+            }
+        }
+    }
+    edge_keys.sort()
+    let edges: Vec<MapEdge> = []
+    for key in edge_keys {
+        let fi = edge_from.lookup(key) ?? 0u64
+        let ti = edge_to.lookup(key) ?? 0u64
+        let w = edge_weights.lookup(key) ?? 1u64
+        nodes[fi].outgoing += 1
+        nodes[ti].incoming += 1
+        edges.push(MapEdge { from:fi,to:ti,weight:w })
+    }
+    ArchMap { project:project.clone(),nodes:move nodes,edges:move edges,
+        total_capabilities:report.total_capabilities,overlap_risks:report.duplicate_risks }
+}
+
+pub fn map_to_answer(m: ArchMap) -> Answer {
+    let rows: Vec<Finding> = []
+    for i in 0..m.nodes.len() {
+        let n = m.nodes[i]
+        let locs: Vec<str> = ["Canonical   ${n.path}","Coordinates   (${n.wx}, ${n.wy})","Symbols   ${n.symbols}"]
+        for e in m.edges {
+            if e.from == i { locs.push("Calls   ${m.nodes[e.to].capability} (${e.weight} link)") }
+            if e.to == i { locs.push("Called by   ${m.nodes[e.from].capability} (${e.weight} link)") }
+        }
+        let body = "${n.symbols} symbols · ${n.incoming} incoming · ${n.outgoing} outgoing · ${n.tests} test link(s)."
+        let st = if n.status == "canonical" { "recorded" } else { "review" }
+        rows.push(Finding { id:n.id.clone(),topic:"Map",kind:"capability",status:move st,
+            title:"${n.capability}   /   ${n.path}",summary:move body,
+            byline:"${n.status}   /   ${n.peers} peer(s)",replaces:"",depends:[],issues:[],locators:move locs })
+    }
+    Answer { project:m.project.clone(),revision:"Architecture map   /   ${m.nodes.len()} nodes, ${m.edges.len()} edges",
+        trust:"Interactive spatial map synced 1:1 with the accessible list. Drag or use arrows to pan; + / - / 0 to zoom.",
+        results:move rows,omitted:[] }
+}
+
+pub fn timeline_answer(project: str, tree: Tree, delta: TreeDelta, journal: Option<Journal>) -> Answer {
+    let rows: Vec<Finding> = []
+    if journal is .Some(j) {
+        let links_opt: Option<Timeline> = try timeline(j)
+        let pos = j.entries.len()
+        while pos > 0 {
+            pos -= 1
+            let e = j.entries[pos]
+            let replaced_by = if links_opt is .Some(links) { links.successor.lookup(e.id) ?? "" } else { "" }
+            let st = if replaced_by != "" { "superseded" } else { "recorded" }
+            let locs: Vec<str> = ["Date   ${e.date}","Author   ${e.author}"]
+            if e.replaces != "" { locs.push("Replaced prior   ${e.replaces}") }
+            if replaced_by != "" { locs.push("Superseded by   $replaced_by") }
+            for c in e.cites { locs.push("${c.file}#L${c.line}   ${c.sha256}") }
+            rows.push(Finding { id:"tl-${e.id}",topic:e.topic.clone(),kind:e.kind.clone(),status:move st,
+                title:"[${e.id}] ${e.title}",summary:e.text.clone(),byline:"Decision timeline   /   ${e.date}",
+                replaces:e.replaces.clone(),depends:e.depends.clone(),issues:[],locators:move locs })
+        }
+    }
+    for ch in delta.changes {
+        let locs: Vec<str> = [ch.path.clone()]
+        if ch.before != "" { locs.push("Before   ${ch.before}") }
+        if ch.after != "" { locs.push("After   ${ch.after}") }
+        rows.push(Finding { id:"delta-${ch.path}",topic:"Workspace",kind:"file",status:ch.status.clone(),
+            title:"${std.text.upper(ch.status)}: ${ch.path}",summary:change_summary(ch),
+            byline:"File comparison   /   ${tree.paths.len()} total paths",replaces:"",depends:[],issues:[],locators:move locs })
+    }
+    Answer { project:project.clone(),revision:"Timeline & comparison   /   ${rows.len()} event(s)",
+        trust:"Chronological comparison of authored decisions (with replacement links) and live workspace file deltas.",
+        results:move rows,omitted:[] }
+}
+
+pub fn hit_test_map(m: ArchMap, mx: i64, my: i64, vx: i64, vy: i64, pan_x: i64, pan_y: i64, zoom: i64) -> Option<u64> {
+    let nw = (196 * zoom) / 100
+    let nh = (74 * zoom) / 100
+    for i in 0..m.nodes.len() {
+        let sx = vx + ((m.nodes[i].wx + pan_x) * zoom) / 100
+        let sy = vy + ((m.nodes[i].wy + pan_y) * zoom) / 100
+        if mx >= sx && mx <= sx + nw && my >= sy && my <= sy + nh {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn node_accent(status: str) -> u64 {
+    if status == "duplicate-risk" { return 0xFF9888 }
+    if status == "contested" { return 0xF8CA89 }
+    0x84D7B7
+}
+
+priv fn paint_spatial_canvas(m: ArchMap, selected_id: str, x: u64, y: u64, width: u64, height: u64,
+    pan_x: i64, pan_y: i64, zoom: i64) needs { Window } {
+    // Top canvas bar with zoom controls and counts
+    let bar_h = 42u64
+    Window.rect(x+14,y+12,width-28,bar_h,0x2A2B36,12)
+    Window.text(x+28,y+12,width-290,bar_h,0xFFF0D8,14,1,"Architecture map   /   ${m.nodes.len()} capabilities  ·  ${m.edges.len()} links")
+    // Zoom controls on right of toolbar: [-], [100%], [+], [Reset]
+    let bx = x + width - 246
+    Window.rect(bx,y+18,34,30,0x373846,8)
+    Window.text(bx,y+18,34,30,0xFFF0D8,15,1," - ")
+    Window.text(bx+38,y+18,52,30,0xD7D5DD,13,1,"${zoom}%")
+    Window.rect(bx+92,y+18,34,30,0x373846,8)
+    Window.text(bx+92,y+18,34,30,0xFFF0D8,15,1," + ")
+    Window.rect(bx+132,y+18,92,30,0x373846,8)
+    Window.text(bx+142,y+18,74,30,0xFFE4BE,13,1,"Reset  0")
+
+    let vx = x + 14
+    let vy = y + 64
+    let vw = width - 28
+    let vh = height - 188
+    Window.rect(vx,vy,vw,vh,0x191A22,16)
+    Window.stroke_rect(vx,vy,vw,vh,0x363744,16,1)
+
+    let sel_idx: Option<u64> = .None
+    for i in 0..m.nodes.len() {
+        if m.nodes[i].id == selected_id { sel_idx = .Some(i); break }
+    }
+
+    Window.clip(vx+2,vy+2,vw-4,vh-4)
+    let nw = (196 * zoom) / 100
+    let nh = (74 * zoom) / 100
+    // Draw directed dependency edges first (unselected muted, connected highlighted)
+    for e in m.edges {
+        let a = m.nodes[e.from]
+        let b = m.nodes[e.to]
+        let ax = vx.to_i64() + ((a.wx + pan_x) * zoom) / 100 + nw / 2
+        let ay = vy.to_i64() + ((a.wy + pan_y) * zoom) / 100 + nh / 2
+        let bx2 = vx.to_i64() + ((b.wx + pan_x) * zoom) / 100 + nw / 2
+        let by2 = vy.to_i64() + ((b.wy + pan_y) * zoom) / 100 + nh / 2
+        let is_out = sel_idx == .Some(e.from)
+        let is_in = sel_idx == .Some(e.to)
+        let col = if is_out { 0xFFAB8E } else if is_in { 0x84D7B7 } else { 0x3A3D4D }
+        let sw = if is_out || is_in { 2u64 } else { 1u64 }
+        Window.line(ax,ay,bx2,by2,col,sw)
+    }
+    // Draw spatial capability cards
+    for i in 0..m.nodes.len() {
+        let n = m.nodes[i]
+        let sx = vx.to_i64() + ((n.wx + pan_x) * zoom) / 100
+        let sy = vy.to_i64() + ((n.wy + pan_y) * zoom) / 100
+        if sx + nw < vx.to_i64() || sy + nh < vy.to_i64() || sx > (vx+vw).to_i64() || sy > (vy+vh).to_i64() { continue }
+        if sx < 0 || sy < 0 { continue }
+        let ux = sx.to_u64()
+        let uy = sy.to_u64()
+        let uw = nw.to_u64()
+        let uh = nh.to_u64()
+        let is_sel = sel_idx == .Some(i)
+        let bg = if is_sel { 0x353240 } else { 0x252631 }
+        let border = if is_sel { 0xFFAB8E } else { 0x454656 }
+        Window.rect(ux,uy,uw,uh,bg,12)
+        Window.stroke_rect(ux,uy,uw,uh,border,12,if is_sel { 2 } else { 1 })
+        Window.rect(ux+4,uy+8,3,if uh > 16 { uh-16 } else { 4 },node_accent(n.status),2)
+        let title_sz = std.num.max(10u64,std.num.min(16u64,(14 * zoom / 100).to_u64()))
+        let meta_sz = std.num.max(9u64,std.num.min(13u64,(11 * zoom / 100).to_u64()))
+        if uw > 24 && uh > 24 {
+            Window.text(ux+14,uy+6,uw-20,22,0xFFF0D8,title_sz,1,n.capability)
+        }
+        if uw > 24 && uh > 44 {
+            Window.text(ux+14,uy+28,uw-20,18,0xC6C3D0,meta_sz,0,file_title(n.path))
+        }
+        if uw > 24 && uh > 60 {
+            Window.text(ux+14,uy+48,uw-20,18,node_accent(n.status),meta_sz,1,"${n.symbols} sym · ${n.incoming} in · ${n.outgoing} out")
+        }
+    }
+    Window.unclip()
+
+    // Bottom live inspector bar for selected node
+    let iy = vy + vh + 12
+    Window.rect(vx,iy,vw,100,0x292A35,14)
+    if sel_idx is .Some(si) {
+        let sel = m.nodes[si]
+        Window.text(vx+18,iy+10,vw-36,24,0xFFAB8E,13,1,"SELECTED CAPABILITY   /   ${std.text.upper(sel.status)}")
+        Window.text(vx+18,iy+34,vw-36,26,0xFFF0D8,18,1,"${sel.capability}   ->   ${sel.path}")
+        Window.text(vx+18,iy+64,vw-36,24,0xD7D5DD,13,0,"${sel.symbols} symbols  ·  ${sel.incoming} incoming  ·  ${sel.outgoing} outgoing  ·  ${sel.tests} test link(s)  ·  Drag or ← → to pan, + / - to zoom")
+    } else {
+        Window.text(vx+18,iy+36,vw-36,28,0xD7D5DD,15,0,"Click any node or use ↑ ↓ in the accessible list on the left. Drag or ← → to pan; + / - / 0 to zoom.")
+    }
+}
+
+priv fn paint_dashboard_card(cx: u64, cy: u64, cw: u64, ch: u64, accent: u64, tag: str, big: str, detail: str) needs { Window } {
+    Window.rect(cx,cy,cw,ch,0x292A35,16)
+    Window.stroke_rect(cx,cy,cw,ch,0x3E3F4D,16,1)
+    Window.rect(cx+14,cy+14,4,22,accent,2)
+    Window.text(cx+26,cy+13,cw-40,24,accent,12,1,tag)
+    Window.text(cx+18,cy+44,cw-36,34,0xFFF0D8,20,1,big)
+    Window.text(cx+18,cy+84,cw-36,ch-96,0xCECBD4,13,2,detail)
+}
+
+priv fn paint_dashboard(st: DashboardStats, x: u64, y: u64, width: u64, height: u64) needs { Window } {
+    let pad = 20u64
+    let gap = 14u64
+    let cw = (width - pad*2 - gap) / 2
+    let ch = std.num.max(130u64,(height - 130 - gap*2) / 3)
+    Window.text(x+pad,y+16,width-pad*2,28,0xFFF0D8,20,1,"Private Development Dashboard")
+    Window.text(x+pad,y+46,width-pad*2,22,0xBBB8C5,13,0,"${st.project}   /   ${st.revision}   /   100% local, zero cloud")
+    let y0 = y + 80
+    paint_dashboard_card(x+pad,y0,cw,ch,0xFFAB8E,"OBJECTIVES & REVIEW","${st.notes_active} active  ·  ${st.notes_review} review",
+        "${st.inbox_pending} pending inbox proposal(s). ${st.interrupted_writes} interrupted write part(s).")
+    paint_dashboard_card(x+pad+cw+gap,y0,cw,ch,0x84D7B7,"ARCHITECTURE & OWNERS","${st.capabilities_total} capabilities",
+        "${st.files_source} source files · ${st.symbols_total} parsed symbols · ${st.overlap_risks} duplicate owner risk(s) · ${st.files_gaps} gap(s).")
+    let y1 = y0 + ch + gap
+    paint_dashboard_card(x+pad,y1,cw,ch,0xB9C8FD,"LIVE GIT & TESTS",st.git_label,
+        "Latest mechanical check: ${st.last_test}")
+    paint_dashboard_card(x+pad+cw+gap,y1,cw,ch,0xF8CA89,"MULTI-HARNESS SESSIONS","${st.sessions_active} active  ·  ${st.lease_conflicts} overlap",
+        "Latest zero-copy-paste handoff: ${st.last_handoff}")
+    let y2 = y1 + ch + gap
+    paint_dashboard_card(x+pad,y2,cw,ch,0xC4B0FF,"CONTEXT-DIET & RULES","${st.diet_precision}% precision",
+        "${st.rules_proposed} auto-distilled rule(s) proposed · ${st.rules_retire} retirement candidate(s).")
+    paint_dashboard_card(x+pad+cw+gap,y2,cw,ch,0x9CE8C8,"PORTABLE & CRASH-SAFE","Append-only & SHA-256",
+        "Decisions, facts, and leases stay local, append-only, and exportable with SHA-256 receipts.")
+}

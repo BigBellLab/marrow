@@ -1,0 +1,79 @@
+namespace marrow
+
+priv fn example_entry(id: str, file: str, replaces: str, relies: Vec<str>) -> Entry {
+    Entry { title:"A decision", id:id.clone(), topic:"delivery", kind:"decision", author:"Review", date:"2026-12-27",
+        text:"Decision $id", replaces:replaces.clone(), depends:relies.clone(),
+        cites:[Citation { file:file.clone(), line:2, sha256:"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" }] }
+}
+
+priv fn example_journal() -> Journal {
+    Journal { schema:1, library:[], project:"fixture", revision:"v1", entries:[
+        example_entry("old","notes.md","",[]), example_entry("new","current.md","old",[]),
+        example_entry("depends","notes.md","",["new"]), example_entry("other","notes.md","",[])] }
+}
+
+test "superseded instructions never return after an edit and independent evidence survives" {
+    let book = example_journal()
+    let graph = timeline(book)?
+    let files: Map<str,Fingerprint> = Map.new()
+    files.insert("notes.md",Fingerprint { path:"notes.md", prior:"", current:book.entries[0].cites[0].sha256.clone(), lines:2 })
+    let answer = recall(book,graph,files,"resume","")?
+    assert answer.results.len() == 3 && answer.omitted[0] == "old"
+    assert answer.results[0].status == "review" && !answer.results[0].summary.contains("Decision")
+    assert answer.results[1].status == "review" && answer.results[2].status == "recorded"
+    assert recall(book,graph,files,"history","delivery")?.results[0].status == "superseded"
+    assert recall(book,graph,files,"impact","current.md")?.results.len() == 2
+    files.insert("current.md", Fingerprint { path:"current.md", prior:"", current:book.entries[1].cites[0].sha256.clone(), lines:1 })
+    assert recall(book,graph,files,"review","")?.results.len() == 2
+    files.insert("current.md", Fingerprint { path:"current.md", prior:"", current:book.entries[1].cites[0].sha256.clone(), lines:2 })
+    assert recall(book,graph,files,"review","")?.results.is_empty()
+}
+
+test "journal links cannot cross the project root or point forward" {
+    for path in [".env.test","auth.json","docs/../outside","docs/NUL.log","a:stream","SECRE~1/x","docs/.git/HEAD","docs/secrets.json"] {
+        assert !allowed_reference(path)
+    }
+    let book = example_journal()
+    book.entries.push(example_entry("bad","open.md","old",[]))
+    let forked: Option<Timeline> = try timeline(book)
+    assert forked.is_none()
+    let bad = example_journal()
+    bad.entries.push(example_entry("cycle","open.md","",["cycle"]))
+    let cyclic: Option<Timeline> = try timeline(bad)
+    assert cyclic.is_none()
+}
+
+test "notes can be found by source path or title" {
+    let b = example_journal()
+    let g = timeline(b)?
+    let files: Map<str,Fingerprint> = Map.new()
+    let history = recall(b,g,files,"history","")?
+    let view = Notebook { rows:[],filter:"current.md" }
+    find_notes(mut view,history)
+    assert view.rows.len() == 1 && history.results[view.rows[0]].id == "new"
+    view.filter = "a decision"
+    find_notes(mut view,history)
+    assert view.rows.len() == 4
+    let overlap = history.clone()
+    overlap.results[2].topic = "notes"
+    view.filter = "notes"
+    find_notes(mut view,overlap)
+    assert view.rows.len() == 1 && view.rows[0] == 2
+}
+
+test "MCP can read only after negotiation and cannot switch roots" {
+    let client = Client {}
+    let ok = "{\"jsonrpc\":\"2.0\",\"id\":\"request-7\",\"method\":\"tools/call\",\"params\":{\"name\":\"marrow_recall_v1\",\"arguments\":{\"mode\":\"resume\"}}}"
+    assert receive(mut client,ok).direct.contains("Initialize first")
+    assert receive(mut client,"{").direct.contains("-32700")
+    let hello = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"client\",\"version\":\"1.0\"}}}"
+    assert receive(mut client,hello).direct.contains("Marrow")
+    assert receive(mut client,ok).direct.contains("Initialize first")
+    assert receive(mut client,"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":{}}").direct.is_empty()
+    assert receive(mut client,"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}").direct.contains("marrow_recall_v1")
+    assert receive(mut client,ok).mode == "resume"
+    assert receive(mut client,"{\"jsonrpc\":\"2.0\",\"id\":\"request-7\",\"method\":\"tools/call\",\"params\":{\"name\":\"marrow_recall_v1\",\"arguments\":{\"mode\":\"history\",\"query\":\"topic\"}}}").query == "topic"
+    assert receive(mut client,"{\"jsonrpc\":\"2.0\",\"id\":\"request-7\",\"method\":\"tools/call\",\"params\":{\"name\":\"marrow_recall_v1\",\"arguments\":{\"mode\":\"history\",\"root\":\"external\"}}}").direct.contains("-32602")
+    assert receive(mut client,"{\"jsonrpc\":\"2.0\",\"id\":\"request-7\",\"method\":\"tools/call\",\"params\":{\"name\":\"marrow_recall_v1\",\"arguments\":{\"mode\":\"evidence\"}}}").direct.contains("-32602")
+    assert receive(mut client,"{\"jsonrpc\":\"2.0\",\"id\":\"request-7\",\"method\":\"tools/call\",\"params\":{\"name\":\"marrow_recall_v1\",\"arguments\":{\"mode\":\"delete\"}}}").direct.contains("-32602")
+}

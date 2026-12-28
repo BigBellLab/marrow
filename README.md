@@ -1,0 +1,183 @@
+# Marrow
+
+**Local-first workspace intelligence, living architecture map, project memory, and multi-harness coordination — written natively in [BLOOD](https://blood-lang.org/).**
+
+Zero cloud. Zero API keys. Zero Node.js or Python runtime. Never writes files inside your repository.
+
+---
+
+## Plug Into Any AI Agent in One Prompt
+
+Drop [`skills/marrow/SKILL.md`](skills/marrow/SKILL.md) into your agent (Claude Code, Codex, Antigravity, Cursor) — or just paste this into chat:
+
+> **"Set up Marrow on this repo from `https://github.com/BigBellLab/marrow` using the MARROW skill."**
+
+Marrow installs a single native binary, runs `marrow init` in place (read-only on your repo), wires itself in over CLI or MCP (`stdio` JSON-RPC 2.0), and keeps every agent session synced on what the codebase owns, what changed, what broke, and what another agent is editing right now.
+
+---
+
+## What Marrow Looks Like
+
+*Real native Windows desktop UI rendered directly from BLOOD (`marrow view`), zero browser/Electron shell:*
+
+| Interactive Architecture & Capability Map | Private Development Dashboard |
+|---|---|
+| ![Marrow Architecture Map](docs/screenshots/architecture-map.png) | ![Marrow Private Dashboard](docs/screenshots/dashboard.png) |
+
+| 1-Click Proposal Review Inbox | Where We Left Off & Citation Recall |
+|---|---|
+| ![Marrow Review Inbox](docs/screenshots/review-inbox.png) | ![Marrow Where We Left Off](docs/screenshots/where-we-left-off.png) |
+
+---
+
+## Why Marrow Exists
+
+AI coding agents lose architectural memory between sessions, re-read entire repositories to burn context budgets, accidentally create duplicate parallel modules ("bolt-on drift"), and step on each other when you switch between harnesses like Claude Code, Codex, and Antigravity.
+
+Marrow solves all five deterministically on your machine:
+
+1. **8-Language Structural Code Graph** — Incremental, local structural parsing across **BLOOD, TypeScript/JavaScript, Rust, Python, SQL, Markdown, JSON/TOML/YAML, and C/C++** (`symbols`, `calls`, `callers`, `references`, `trace`, `tests`) with explicit parser-gap reporting.
+2. **Canonical Ownership Guard** — Automatically maps canonical owners per capability across your repo. Before creating any new module, agents run `marrow owner-check <path>` and receive an immediate `duplicate-warning` pointing to the existing canonical owner instead of bolting on a duplicate.
+3. **Context-Diet Task Brief Packs** — Compiles minimal whole-file task packs (`marrow pack "<task>"`) using graph neighbors, linked tests, active decisions, and historical precision — paired with an explicit **Named Omission Manifest** and measured token-savings receipt (typically saving 75–97% of workspace bytes without mid-file truncation).
+4. **Lean Memory Split & Multi-Harness Coordination** — Separates **auto-captured mechanical facts** (Git branch/commit/worktree, file deltas, test runs, reopened stale citations — zero approval friction) from **human-reviewed decisions** (propose-only from agents, distinct-reviewer `accept` / `reject` / `reverse`, crash-safe metadata-only `receipt` lookups). Adds live **multi-harness check-in, advisory soft file leases (with automatic TTL expiry), overlap detection, and zero-copy-paste handoffs**.
+5. **Dual-Hero Native Desktop UI + Portable Transfer** — Pairs `"Where we left off"` + 1-click Review Inbox with a zoomable/pannable Architecture Map, Private Dev Dashboard, Timeline/Comparison view, keyboard-only navigation, accessible list parity, and SHA-256 verified selective `export` / `import`.
+
+---
+
+## Quickstart
+
+### 1. Install `marrow`
+
+**Prebuilt verified release (once a release tag is published on [Releases](https://github.com/BigBellLab/marrow/releases)):**
+
+- **macOS / Linux:**
+  ```sh
+  curl -fsSL https://raw.githubusercontent.com/BigBellLab/marrow/main/tools/install/install.sh -o /tmp/marrow-install.sh
+  sh /tmp/marrow-install.sh
+  export PATH="$HOME/.marrow/bin:$PATH"
+  marrow --version
+  ```
+- **Windows (PowerShell 5.1+ / 7+):**
+  ```powershell
+  Invoke-WebRequest -UseBasicParsing https://raw.githubusercontent.com/BigBellLab/marrow/main/tools/install/install.ps1 -OutFile "$env:TEMP\marrow-install.ps1"
+  powershell -ExecutionPolicy Bypass -File "$env:TEMP\marrow-install.ps1"
+  marrow --version
+  ```
+
+**Or build from source (requires [BLOOD](https://blood-lang.org/) `0.0.25+` and Clang 16+):**
+
+```sh
+git clone https://github.com/BigBellLab/marrow.git
+cd marrow
+blood check
+blood lint
+blood test --engine vm
+
+# macOS / Linux (Linux requires OpenSSL dev headers: libssl-dev / openssl-devel)
+blood build marrow.cli.main --release -o dist/marrow
+
+# Windows (ensure lld-link.exe is on PATH)
+blood build marrow.cli.main --release -o dist/marrow.exe
+```
+
+### 2. Initialize any repository in 1 command
+
+```sh
+cd /path/to/your/project
+marrow init
+```
+
+All Marrow state is stored strictly **outside** your repository under `MARROW_HOME` (`%LOCALAPPDATA%\Marrow` on Windows, `~/.marrow` or `$XDG_DATA_HOME/marrow` on macOS/Linux). Nothing is written into your Git tree.
+
+### 3. Use via CLI, MCP, or Desktop UI
+
+```sh
+# Orient immediately ("Where we left off" + Git + live sessions + handoffs + reviews)
+marrow brief
+
+# Get a minimal Context-Diet task pack with Named Omissions
+marrow pack "fix auth token refresh"
+
+# Prevent duplicate bolt-on modules before creating a file
+marrow owner-check src/new_router.ts
+
+# Navigate code across 8 languages
+marrow symbols router
+marrow callers src/router.ts::routeJob
+marrow tests src/router.ts::routeJob
+
+# Coordinate parallel agents with soft file leases & zero-copy-paste handoffs
+marrow checkin codex-1 codex "Refactor router" "src/router.ts"
+marrow record-test passed 0 "npm test" "src/router.ts"
+marrow checkout codex-1 codex "Router refactor done; all tests green."
+
+# Open the native desktop UI (Windows)
+marrow view map
+marrow view dashboard
+marrow view inbox
+marrow view notes
+```
+
+### 4. Wire into Claude Code, Codex, Antigravity, or Cursor (MCP)
+
+```json
+{
+  "mcpServers": {
+    "marrow": {
+      "command": "marrow",
+      "args": ["mcp-agent", "claude", "--project", "/absolute/path/to/your/project"]
+    }
+  }
+}
+```
+
+Use `["mcp", "--project", "..."]` for strict read-only access, or `["mcp-agent", "<actor>", "--project", "..."]` to let the agent submit decision proposals (`marrow_propose_v1`), coordinate soft file leases (`marrow_session_v1`), and log mechanical test results (`marrow_observe_v1`) while enforcing separate human review for all approvals.
+
+---
+
+## Use Marrow as a BLOOD Library
+
+Marrow is structured as both a standalone binary and a reusable BLOOD library package (`package.blood`). See [`examples/consumer/`](examples/consumer/) for a standalone BLOOD package importing `marrow`:
+
+```blood
+Package {
+    name: "my_tool"
+    version: "0.1.0"
+    entry: "my_tool.main"
+    deps: [
+        Dep {
+            name: "marrow"
+            source: .Path { path: "../marrow" }
+            allow_ffi: true
+        }
+    ]
+}
+```
+
+---
+
+## Platform Support (`v0.1.0`)
+
+| Platform | CLI & Code Graph | MCP Server | Crash-Safe Storage & OS SHA-256 | Native Desktop UI (`marrow view`) |
+|---|---|---|---|---|
+| **Windows x64** | Full | Full | Win32 `CreateFileW` + `BCrypt` | Full (Win32 + DWM + High-DPI) |
+| **macOS arm64** | Full | Full | POSIX `openat(O_NOFOLLOW)` + `CommonCrypto` | Planned (headless CLI/MCP today) |
+| **Linux x86_64 / arm64** | Full | Full | POSIX `openat(O_NOFOLLOW)` + `OpenSSL EVP` | Planned (headless CLI/MCP today) |
+
+---
+
+## Security & Architecture Boundaries
+
+- **Audited OS cryptography only:** Uses Windows `BCrypt`, macOS `CommonCrypto`, and Linux `OpenSSL EVP` for all SHA-256 checks — never unaudited pre-1.0 language crypto.
+- **No symlink escapes or secret indexing:** Walks paths without following symlinks/reparse points and automatically skips `.env*`, `.ssh`, `*.pem`, `*.key`, credentials, OS system directories, and build caches.
+- **Untrusted content boundary:** Recalled notes, proposals, and filenames are treated strictly as data.
+- **Distinct reviewer enforcement:** An actor that proposes a record cannot self-approve or self-reverse it.
+- **Zero-discovery pinned mode:** For locked-down host automation, `marrow connect <profile.marrow-profile> <sha256>` verifies an exact SHA-256 pinned read-only profile with zero directory discovery.
+
+See [`SECURITY.md`](SECURITY.md) and [`CONTRIBUTING.md`](CONTRIBUTING.md) for details.
+
+---
+
+## License
+
+[MIT](LICENSE) — Copyright (c) 2026 Big Bell Lab.

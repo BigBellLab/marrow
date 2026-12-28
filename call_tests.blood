@@ -1,0 +1,91 @@
+namespace marrow
+
+priv fn exam(path: str, source: str) -> ParsedUnit fails { Problem } {
+    parse_unit(path,"123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0",source)?
+}
+
+test "BLOOD resolves a test to a helper and a native service, never text" {
+    let unit = exam("board.blood","namespace boards\npub fn visible_files(x:u64)->u64 { Math.limit(x) }\npriv fn earlier(x:u64)->u64 { x - visible_files(x) }\ntest \"history keeps the previous files\" { assert earlier(9)==5 }\n")?
+    let other = exam("calls.blood","namespace boards\npub extern service Math {\n fn limit(x:u64) -> u64 = \"demo_limit\"\n}\npriv fn decoy() { let name = \"visible_files(42)\" // earlier(2)\n}")?
+    let graph = link_units([unit,other])?
+    let trace = code_answer(graph,"trace","earlier",CodeContext { project:"local",revision:"D1" })?
+    assert trace.results.len() == 3
+    assert trace.results[1].title == "visible_files"
+    assert trace.results[2].title == "Math.limit" && trace.results[2].summary.contains("demo_limit")
+    let tests = code_answer(graph,"tests","visible_files",CodeContext { project:"local",revision:"D1" })?
+    assert tests.results.len() == 1 && tests.results[0].kind == "test"
+    let refs = code_answer(graph,"callers","earlier",CodeContext { project:"local",revision:"D1" })?
+    assert refs.results.len() == 1 && refs.results[0].locators[0].contains("#L4")
+}
+
+test "two same names in unrelated modules never satisfy a broken import" {
+    let real = exam("src/entry.ts","export function selectWorker(x:string){return x}")?
+    let decoy = exam("src/old.ts","export function selectWorker(x:string){return 'selectWorker(x)'}")?
+    let check = exam("test/entry.test.ts","import {selectWorker as choose} from '../src/entry.js'\nexport function checkFollow() { choose('one'); choose('two') }")?
+    let normal = link_units([real.clone(),decoy.clone(),check.clone()])?
+    let callers = code_answer(normal,"callers","src/entry.ts::selectWorker",CodeContext { project:"t",revision:"1" })?
+    assert callers.results.len() == 1 && callers.results[0].title == "checkFollow"
+    assert code_answer(normal,"callers","src/old.ts::selectWorker",CodeContext { project:"t",revision:"1" })?.results.is_empty()
+    let broken = link_units([decoy.clone(),check.clone()])?
+    assert code_answer(broken,"trace","checkFollow",CodeContext { project:"t",revision:"2" })?.results.len() == 1
+    assert code_answer(broken,"symbols","checkFollow",CodeContext { project:"t",revision:"2" })?.results[0].status == "partial"
+    let restored = link_units([real,decoy,check])?
+    assert std.json.encode(code_answer(restored,"callers","src/entry.ts::selectWorker",CodeContext { project:"t",revision:"1" })?) == std.json.encode(callers)
+}
+
+test "a cycle terminates and passing a function is not a call" {
+    let f = exam("lib.blood","namespace demo\npriv fn a() { b() }\npriv fn b() { a() }\npriv fn c() { let callback = a }")?
+    let graph = link_units([f])?
+    assert code_answer(graph,"references","a",CodeContext { project:"d",revision:"x" })?.results.len() == 2
+    assert code_answer(graph,"callers","a",CodeContext { project:"d",revision:"x" })?.results.len() == 1
+    assert code_answer(graph,"trace","a",CodeContext { project:"d",revision:"x" })?.results.len() == 2
+}
+
+test "untrusted text and broken syntax cannot manufacture source calls" {
+    let f = exam("alpha.ts","export function target() {}\nexport function quiet() { /* target() */ const q=/target()/; return 'target()' }")?
+    let g = exam("beta.ts","export function target() {}")?
+    let graph = link_units([f,g])?
+    assert code_answer(graph,"callers","alpha.ts::target",CodeContext { project:"x",revision:"1" })?.results.is_empty()
+    assert code_answer(graph,"calls","target",CodeContext { project:"x",revision:"1" })?.results[0].status == "ambiguous"
+    let invalid: Option<ParsedUnit> = try exam("bad.blood","namespace broken\nfn call() {")
+    assert invalid.is_none()
+}
+
+test "a parameter hiding a name must not create a false incoming link" {
+    let f = exam("app.ts","export function target() {}\nexport function other(target:()=>number) { return target() }")?
+    let g = link_units([f])?
+    assert code_answer(g,"callers","target",CodeContext { project:"x",revision:"1" })?.results.is_empty()
+    assert code_answer(g,"symbols","other",CodeContext { project:"x",revision:"1" })?.results[0].status == "partial"
+}
+
+test "a caller list is identical after an offline import change and branch restoration" {
+    let target = exam("src/entry.ts","export function selectWorker(role:string) { return role }")?
+    let ref = exam("test/entry.test.ts","import {selectWorker} from '../src/entry.js'\nexport function checkFollow(){ selectWorker('one'); selectWorker('two') }")?
+    let second = exam("src/window.ts","import {selectWorker} from './entry.js'\nexport function follow(){selectWorker('three')}")?
+    let changed = exam("test/entry.test.ts","import {selectWorker} from '../missing.js'\nexport function checkFollow(){ selectWorker('one') }")?
+    let ctx = CodeContext { project:"sample",revision:"local" }
+    let a = link_units([target.clone(),ref.clone(),second.clone()])?
+    let b = link_units([target.clone(),changed,second.clone()])?
+    let c = link_units([second.clone(),target.clone()])?
+    let d = link_units([second,target,ref])?
+    let initial = code_answer(a,"callers","selectWorker",ctx)?
+    assert initial.results.len() == 2
+    assert code_answer(b,"callers","selectWorker",ctx)?.results.len() == 1
+    assert code_answer(c,"callers","selectWorker",ctx)?.results.len() == 1
+    let after = code_answer(d,"callers","selectWorker",ctx)?
+    assert std.json.encode(after) == std.json.encode(initial)
+    assert code_answer(d,"tests","selectWorker",ctx)?.results[0].title == "checkFollow"
+}
+
+test "a regular expression declaration stays distinct from a function and a native implementation" {
+    let a = exam("parse.ts","const match = /test\\s+item/;\ntype Data = { name:string }\nexport function take(x:string) { return x.matchAll(match) }")?
+    assert a.definitions.len() == 3
+    let b = exam("route.blood","namespace test_io\npub extern service Machine { fn send(n:u64) -> i32 = \"demo_send\" }")?
+    let c = exam("io.c","// int demo_send(int n) { }\nint demo_send(int n);\nint demo_send(int n) { return n; }")?
+    let g = link_units([a,b,c])?
+    let ctx = CodeContext { project:"scope",revision:"current" }
+    let native = code_answer(g,"symbols","Machine.send",ctx)?
+    assert native.results[0].locators[1].contains("io.c#L3")
+    assert code_answer(g,"references","match",ctx)?.results[0].title == "take"
+    assert code_answer(g,"callers","match",ctx)?.results.is_empty()
+}

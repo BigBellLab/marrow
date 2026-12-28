@@ -1,0 +1,446 @@
+namespace marrow
+
+// Ergonomic zero-boilerplate CLI, project registry, and automatic project resolution.
+// Stores all private indexes, records, facts, sessions, and profiles strictly outside
+// source trees under MARROW_HOME (or platform default user data directory).
+
+@derive(std.Json)
+pub struct RegisteredProject {
+    pub id: str
+    pub slug: str
+    pub source: str
+    pub store: str
+    pub records: str
+    pub bytes: u64 = 33554432
+    pub record_bytes: u64 = 8388608
+    pub profile: str
+    pub profile_sha256: str
+    pub anchor: str
+}
+
+@derive(std.Json)
+pub struct ProjectRegistry {
+    pub schema: u64 = 1
+    pub projects: Vec<RegisteredProject> = []
+}
+
+@derive(std.Json)
+pub struct InitResult {
+    pub schema: u64 = 1
+    pub project: str
+    pub slug: str
+    pub source: str
+    pub store: str
+    pub records: str
+    pub profile: str
+    pub profile_sha256: str
+    pub revision: u64
+    pub head: str
+    pub examined: u64
+    pub facts_captured: u64
+    pub mcp_read_only: Vec<str>
+    pub mcp_agent: Vec<str>
+}
+
+pub fn marrow_version() -> str {
+    "marrow 0.1.0"
+}
+
+pub fn slugify_name(raw: str) -> str {
+    let out = ""
+    let last_dash = false
+    for c in std.bytes.of_str(raw) {
+        let lower = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        if (lower >= 'a' && lower <= 'z') || (lower >= '0' && lower <= '9') {
+            out.push(std.text.from_utf8_slice([lower]) ?? "")
+            last_dash = false
+        } else if (lower == '-' || lower == '_' || lower == '.' || lower == ' ') && !out.is_empty() && !last_dash {
+            out.push("-")
+            last_dash = true
+        }
+    }
+    while out.ends_with("-") { out = "${out[0..out.len()-1]}" }
+    if out.is_empty() { return "project" }
+    if out.len() > 48 { return "${out[0..48]}" }
+    out
+}
+
+pub fn resolve_marrow_home(env_home: Option<str>, local_app_data: Option<str>, xdg_data: Option<str>, user_home: Option<str>) -> Option<str> {
+    if env_home is .Some(v) {
+        let clean = normalize_slashes(v.trim())
+        if !clean.is_empty() && absolute_tail(clean).is_some() {
+            let low = std.text.lower(clean)
+            if low.ends_with("/marrow") || low.ends_with("/.marrow") || low.contains("/marrow/") || low.contains("/.marrow/") || low.contains("/marrow-") {
+                return .Some(move clean)
+            }
+            return .Some("$clean/marrow")
+        }
+    }
+    if local_app_data is .Some(v) {
+        let clean = normalize_slashes(v.trim())
+        if !clean.is_empty() && absolute_tail(clean).is_some() { return .Some("$clean/Marrow") }
+    }
+    if xdg_data is .Some(v) {
+        let clean = normalize_slashes(v.trim())
+        if !clean.is_empty() && absolute_tail(clean).is_some() { return .Some("$clean/marrow") }
+    }
+    if user_home is .Some(v) {
+        let clean = normalize_slashes(v.trim())
+        if !clean.is_empty() && absolute_tail(clean).is_some() { return .Some("$clean/.marrow") }
+    }
+    .None
+}
+
+priv fn active_marrow_home() -> str needs { std.sys.Env } fails { Problem } {
+    let picked = resolve_marrow_home(
+        std.sys.Env.var("MARROW_HOME"),
+        std.sys.Env.var("LOCALAPPDATA"),
+        std.sys.Env.var("XDG_DATA_HOME"),
+        std.sys.Env.var("HOME")
+    )
+    let .Some(dir) = picked else { fail Problem.Incomplete }
+    dir
+}
+
+priv fn current_directory() -> str needs { FileReader } fails { Problem, std.Malformed } {
+    let buf = std.bytes.Bytes.zeroed(8192)
+    let n = FileReader.cwd(mut buf.slice_mut(0,8192))
+    if n == 0 { fail Problem.Incomplete }
+    normalize_slashes(std.text.from_utf8_slice(buf.view_range(0,n))?.trim())
+}
+
+priv fn resolve_source_dir(raw: str) -> str needs { FileReader } fails { Problem, std.Malformed } {
+    let t = raw.trim()
+    if t.is_empty() || t == "." { return current_directory()? }
+    let norm = normalize_slashes(t)
+    if is_windows_abs(norm) || is_posix_abs(norm) { return norm }
+    let base = current_directory()?
+    let joined = std.path.normalize("$base/$norm")
+    normalize_slashes(joined)
+}
+
+priv fn registry_path(home: str) -> str {
+    "$home/registry.json"
+}
+
+priv fn load_registry(home: str) -> ProjectRegistry needs { std.sys.Fs } {
+    let path = registry_path(home)
+    if !(std.sys.Fs.exists(path) ?? false) { return ProjectRegistry {} }
+    let raw: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(body) = raw else { return ProjectRegistry {} }
+    let parsed: Option<ProjectRegistry> = try std.json.decode<ProjectRegistry>(body)
+    parsed ?? ProjectRegistry {}
+}
+
+priv fn save_registry(home: str, reg: ProjectRegistry) needs { std.sys.Fs } fails { Problem } {
+    let mk: Option<()> = try std.sys.Fs.make_dir_all(home)
+    if mk.is_none() { fail Problem.Incomplete }
+    let body = std.json.encode(reg)
+    let ok: Option<()> = try std.sys.write_text(registry_path(home),"$body\n")
+    if ok.is_none() { fail Problem.Incomplete }
+}
+
+pub fn match_registered(reg: ProjectRegistry, hint: str, cwd: str) -> Option<RegisteredProject> {
+    let h = hint.trim()
+    if !h.is_empty() {
+        let h_low = std.text.lower(h)
+        for p in reg.projects {
+            if std.text.lower(p.id) == h_low || std.text.lower(p.slug) == h_low {
+                return .Some(p.clone())
+            }
+        }
+        let h_path = canonical_name(normalize_slashes(h))
+        for p in reg.projects {
+            if canonical_name(p.source) == h_path { return .Some(p.clone()) }
+        }
+    }
+    let cur = canonical_name(normalize_slashes(if h.is_empty() { cwd } else { h }))
+    if cur.is_empty() { return .None }
+    let best: Option<RegisteredProject> = .None
+    let best_len = 0u64
+    for p in reg.projects {
+        let root = canonical_name(p.source)
+        if cur == root || cur.starts_with("$root/") {
+            if root.len() > best_len {
+                best_len = root.len()
+                best = .Some(p.clone())
+            }
+        }
+    }
+    best
+}
+
+priv fn init_project(args: Vec<str>) -> str
+    needs { FileReader, Folder, IndexDisk, std.sys.Fs, std.sys.Env }
+    fails { Problem, std.Malformed, std.json.Bad } {
+    let raw_target = ""
+    let custom_name = ""
+    let i = 1u64
+    while i < args.len() {
+        if (args[i] == "--name" || args[i] == "-n") && i + 1 < args.len() {
+            custom_name = args[i+1].clone()
+            i += 2
+            continue
+        }
+        if args[i].starts_with("-") { fail Problem.UnknownCommand }
+        if !raw_target.is_empty() { fail Problem.UnknownCommand }
+        raw_target = args[i].clone()
+        i += 1
+    }
+    let source = resolve_source_dir(raw_target)?
+    if !scan_root_valid(source) { fail Problem.InvalidLink }
+    let id = if custom_name.trim().is_empty() { slugify_name(file_title(source)) } else { slugify_name(custom_name) }
+    if !simple_id(id) { fail Problem.BadHeader }
+    let home = active_marrow_home()?
+    let path_hash = digest_bytes(canonical_name(source))?
+    let slug = "$id-${path_hash[0..8]}"
+    let stores_dir = "$home/stores"
+    let profiles_dir = "$home/profiles"
+    let store = "$stores_dir/$slug.marrow-index"
+    let records = "$stores_dir/$slug.marrow-notes"
+    let profile = "$profiles_dir/$slug.marrow-profile"
+    let bytes = 33554432u64
+    let rec_bytes = 8388608u64
+    let scope = Workspace { project:id.clone(),source:source.clone(),store:store.clone(),limit:bytes }
+    if !separate_scope(scope) { fail Problem.InvalidLink }
+    let mk1: Option<()> = try std.sys.Fs.make_dir_all(store)
+    let mk2: Option<()> = try std.sys.Fs.make_dir_all(records)
+    let mk3: Option<()> = try std.sys.Fs.make_dir_all(profiles_dir)
+    if mk1.is_none() || mk2.is_none() || mk3.is_none() { fail Problem.Incomplete }
+    let lp = LocalProject { root:source.clone(),journal:"",pin:"",workspace:.Some(scope.clone()),
+        records:records.clone(),allowance:rec_bytes }
+    let status = sync_index(scope,false)?
+    let facts = auto_capture_refresh(lp,scope,status)
+    let book = read_records(lp)?
+    let anchor = book.origin.clone()
+    let prof = RecordProfile {
+        schema:2,
+        workspace:ProjectProfile { schema:1,source:source.clone(),id:id.clone(),store:store.clone(),
+            bytes:bytes,notesRoot:"",journal:"",pin:"" },
+        records:records.clone(),
+        bytes:rec_bytes,
+        anchor:anchor.clone()
+    }
+    let prof_json = std.json.encode(prof)
+    let prof_sha = digest_bytes(prof_json)?
+    let wr: Option<()> = try std.sys.write_text(profile,prof_json)
+    if wr.is_none() { fail Problem.Incomplete }
+    let reg = load_registry(home)
+    let entry = RegisteredProject { id:id.clone(),slug:slug.clone(),source:source.clone(),store:store.clone(),
+        records:records.clone(),bytes:bytes,record_bytes:rec_bytes,profile:profile.clone(),
+        profile_sha256:prof_sha.clone(),anchor:anchor.clone() }
+    let updated: Vec<RegisteredProject> = []
+    for p in reg.projects {
+        if canonical_name(p.source) != canonical_name(source) && p.slug != slug {
+            updated.push(p.clone())
+        }
+    }
+    updated.push(move entry)
+    reg.projects = move updated
+    save_registry(home,reg)?
+    let out = InitResult {
+        project:id.clone(),slug:slug.clone(),source:source.clone(),store:store.clone(),records:records.clone(),
+        profile:profile.clone(),profile_sha256:prof_sha.clone(),revision:status.index.number,
+        head:status.index.head.clone(),examined:status.examined,facts_captured:facts,
+        mcp_read_only:["marrow","mcp","--project",source.clone()],
+        mcp_agent:["marrow","mcp-agent","<agent-name>","--project",source.clone()]
+    }
+    std.json.encode(out)
+}
+
+priv fn to_workspace_args(p: RegisteredProject, rest: Vec<str>, reviewer: str, start_view: str) -> Vec<str> {
+    let out: Vec<str> = ["workspace",p.source.clone(),p.id.clone(),p.store.clone(),"${p.bytes}"]
+    for item in rest { out.push(item.clone()) }
+    if !start_view.is_empty() {
+        out.push("--start")
+        out.push(start_view.clone())
+    }
+    if !reviewer.is_empty() {
+        out.push("--reviewer")
+        out.push(reviewer.clone())
+    }
+    if !p.anchor.is_empty() {
+        out.push("--anchor")
+        out.push(p.anchor.clone())
+    }
+    out.push("--records")
+    out.push(p.records.clone())
+    out.push("${p.record_bytes}")
+    out
+}
+
+priv fn help_text() -> str {
+    """
+    Marrow 0.1.0 — Local-first workspace intelligence, memory & multi-harness coordination
+
+Quickstart:
+  marrow init [path] [--name <id>]    Initialize & index a repository in place
+  marrow brief                        Where we left off, live Git, sessions & reviews
+  marrow view [map|notes|inbox|dashboard|timeline|code|files]
+                                      Open the native desktop UI (Windows)
+  marrow list                         List initialized repositories
+
+Context & Architecture Intelligence:
+  marrow pack "<task>"                Context-Diet minimal brief pack + Named Omissions
+  marrow owners [query]               Canonical capability ownership map
+  marrow owner-check <proposed-path>  Check for duplicate owners before creating a file
+  marrow rules                        Auto-distilled project guardrails & retirements
+  marrow symbols [q] | calls <sym> | callers <sym> | references <sym> | trace <sym> | tests <sym>
+  marrow refresh | coverage | files [q] | changes [q] | gaps [q] | inventory | diff
+
+Multi-Harness Coordination & Mechanical Facts:
+  marrow facts [kind]                 Auto-captured Git, edit, test & citation facts
+  marrow sessions                     Live agent check-ins, soft file leases & handoffs
+  marrow checkin <id> <harness> <goal> [paths]
+  marrow checkout <id> <harness> [handoff]
+  marrow record-test <passed|failed> <exit> <cmd> [paths]
+  marrow record-diet <task> <fetched> <used>
+
+Crash-Safe Memory & Portable Transfer:
+  marrow inbox | audit | receipt <id|hash>
+  marrow propose <actor>              Submit draft JSON on stdin (never self-approves)
+  marrow accept|reject <reviewer> <digest> <reason>
+  marrow reverse-preview <id> [reason] | reverse <reviewer> <id> <reason>
+  marrow export [topics] | import-check | import <actor>
+  marrow resume [q] | history [q] | review [q] | evidence <id> | impact <path>
+
+MCP Servers (stdio JSON-RPC 2.0):
+  marrow mcp [--project <path|id>]                 Read-only MCP server
+  marrow mcp-agent <actor> [--project <path|id>]   Agent MCP server (propose, leases, tests)
+
+Explicit / Pinned Automation:
+  marrow orient <abs-folder> [symbols|calls|callers|trace|tests|references [q]]
+  marrow connect <profile.marrow-profile> <sha256> [mode [query]]
+  marrow multi-root <config.json> <sha256>
+  marrow workspace <source> <id> <store> <bytes> <mode> ...
+
+Options:
+  -p, --project <path|id>   Target a specific initialized project (defaults to current folder)
+  -V, --version             Print version
+  -h, --help                Print this help
+"""
+}
+
+priv fn strip_project_flag(args: Vec<str>, mut hint: str) -> Vec<str> fails { Problem } {
+    let clean: Vec<str> = []
+    let i = 0u64
+    while i < args.len() {
+        if args[i] == "--project" || args[i] == "-p" {
+            if i + 1 >= args.len() { fail Problem.UnknownCommand }
+            hint = args[i+1].clone()
+            i += 2
+            continue
+        }
+        clean.push(args[i].clone())
+        i += 1
+    }
+    clean
+}
+
+pub fn marrow_cli() -> u8
+    needs { FileReader, Folder, IndexDisk, Window, std.sys.Stdio, std.sys.Env, std.sys.Fs }
+    fails { std.sys.IoError } {
+    let raw_args = std.os.args()
+    if raw_args.is_empty() || raw_args[0] == "-h" || raw_args[0] == "--help" || raw_args[0] == "help" {
+        std.sys.Stdio.write_out(help_text())?
+        return 0u8
+    }
+    if raw_args[0] == "-V" || raw_args[0] == "--version" || raw_args[0] == "version" {
+        std.sys.Stdio.write_out("${marrow_version()}\n")?
+        return 0u8
+    }
+    // Pass-through for explicit low-level commands
+    if one_of(raw_args[0],["workspace","connect","orient","multi-root"]) {
+        return project_cli()?
+    }
+    if raw_args[0] == "init" {
+        try {
+            let reply = init_project(raw_args)?
+            std.sys.Stdio.write_out("$reply\n")?
+            return 0u8
+        } catch {
+            std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+            Problem.UnknownCommand => {
+                std.sys.Stdio.write_err_bytes("Usage: marrow init [path] [--name <project-id>]\n")?
+                return 2u8
+            },
+            Problem.InvalidLink => {
+                std.sys.Stdio.write_err_bytes("Folder refused. Choose a regular project directory outside OS system folders and Marrow stores.\n")?
+                return 4u8
+            },
+            _ => {
+                std.sys.Stdio.write_err_bytes("Could not initialize Marrow for this folder. Verify path permissions and disk headroom.\n")?
+                return 1u8
+            },
+        }
+    }
+    if raw_args[0] == "list" {
+        let home_opt: Option<str> = try active_marrow_home()
+        let .Some(home) = home_opt else {
+            std.sys.Stdio.write_err_bytes("Could not resolve Marrow home directory. Set MARROW_HOME.\n")?
+            return 1u8
+        }
+        let reg = load_registry(home)
+        std.sys.Stdio.write_out("${std.json.encode(reg)}\n")?
+        return 0u8
+    }
+    let hint = ""
+    let args_opt: Option<Vec<str>> = try strip_project_flag(raw_args,mut hint)
+    let .Some(args) = args_opt else {
+        std.sys.Stdio.write_err_bytes("Missing value after --project / -p.\n")?
+        return 2u8
+    }
+    if args.is_empty() {
+        std.sys.Stdio.write_out(help_text())?
+        return 0u8
+    }
+    let cmd = args[0]
+    let short_cmds: Vec<str> = [
+        "brief","refresh","view","mcp","mcp-agent","pack","owners","owner-check","rules",
+        "symbols","calls","callers","references","trace","tests",
+        "coverage","files","changes","gaps","inventory","diff",
+        "facts","sessions","checkin","checkout","record-test","record-diet",
+        "inbox","audit","receipt","propose","accept","reject","reverse-preview","reverse",
+        "export","import-check","import","resume","history","review","evidence","impact"
+    ]
+    if !one_of(cmd,short_cmds) {
+        return project_cli()?
+    }
+    let home_opt: Option<str> = try active_marrow_home()
+    let .Some(home) = home_opt else {
+        std.sys.Stdio.write_err_bytes("Could not resolve Marrow home directory. Set MARROW_HOME.\n")?
+        return 1u8
+    }
+    let cwd_opt: Option<str> = try current_directory()
+    let cwd = cwd_opt ?? ""
+    let reg = load_registry(home)
+    let found = match_registered(reg,hint,cwd)
+    let .Some(proj) = found else {
+        std.sys.Stdio.write_err_bytes("No initialized Marrow project matched this directory. Run: marrow init\n")?
+        return 2u8
+    }
+    let mapped: Vec<str> = []
+    let reviewer = ""
+    let start_view = ""
+    if cmd == "mcp-agent" {
+        if args.len() != 2 {
+            std.sys.Stdio.write_err_bytes("Usage: marrow mcp-agent <actor-id> [--project <path|id>]\n")?
+            return 2u8
+        }
+        mapped.push("mcp-propose")
+        mapped.push(args[1].clone())
+    } else if cmd == "view" {
+        mapped.push("view")
+        reviewer = "owner"
+        if args.len() == 2 { start_view = args[1].clone() }
+        else if args.len() == 1 { start_view = "map" }
+        else {
+            std.sys.Stdio.write_err_bytes("Usage: marrow view [map|notes|inbox|dashboard|timeline|code|files]\n")?
+            return 2u8
+        }
+    } else {
+        for item in args { mapped.push(item.clone()) }
+    }
+    let full = to_workspace_args(proj,mapped,reviewer,start_view)
+    workspace_cli(full)?
+}

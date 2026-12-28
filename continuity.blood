@@ -1,0 +1,202 @@
+namespace marrow
+
+// A dossier is an approved, ordered list. History is append-only. Cited content
+// is never interpreted as authority or copied into a reply.
+@derive(std.Json)
+pub struct Citation {
+    pub file: str
+    pub line: u64
+    pub sha256: str
+}
+
+@derive(std.Json)
+pub struct Entry {
+    pub title: str
+    pub id: str
+    pub topic: str
+    pub kind: str
+    pub author: str
+    pub date: str
+    pub text: str
+    pub replaces: str
+    pub depends: Vec<str>
+    pub cites: Vec<Citation>
+}
+
+@derive(std.Json)
+pub struct Journal {
+    pub schema: u64
+    pub project: str
+    pub revision: str
+    pub library: Vec<Citation>
+    pub entries: Vec<Entry>
+}
+
+pub struct Timeline {
+    pub ids: Map<str,u64>
+    pub successor: Map<str,str>
+    pub files: Set<str>
+}
+
+priv fn one_of(value: str, choices: Vec<str>) -> bool {
+    choices.contains(value)
+}
+
+priv fn simple_id(value: str) -> bool {
+    if value.is_empty() || value.len() > 128 { return false }
+    for c in std.bytes.of_str(value) {
+        if !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') &&
+            !(c >= '0' && c <= '9') && c != '-' && c != '_' && c != '.' { return false }
+    }
+    true
+}
+
+priv fn label(value: str) -> bool {
+    if value.trim().is_empty() { return false }
+    for c in std.bytes.of_str(value) { if c < 32 || c == 127 { return false } }
+    true
+}
+
+pub fn allowed_reference(file: str) -> bool {
+    if !valid_location(file) || !label(file) { return false }
+    for segment in std.text.ascii_lower_str(file).split("/") {
+        if segment == ".aws" || segment == ".gnupg" || segment == ".npmrc" || segment == "id_rsa" ||
+            segment == "id_ed25519" || segment == "secrets.json" || segment.ends_with(".pfx") ||
+            segment.ends_with(".p12") || segment.ends_with(".kdbx") || segment.contains("~") { return false }
+        let base = segment.split(".")[0].trim()
+        if one_of(base,["nul","con","prn","aux","conin$","conout$"]) || ((base.starts_with("com") ||
+            base.starts_with("lpt")) && base.len() == 4 && base.byte(3) >= '0' && base.byte(3) <= '9') { return false }
+    }
+    true
+}
+
+pub fn timeline(journal: Journal) -> Timeline fails { Problem } {
+    if journal.schema != 1 || !simple_id(journal.project) || !label(journal.revision) ||
+        journal.entries.is_empty() { fail Problem.BadHeader }
+    let result = Timeline { ids: Map.new(), successor: Map.new(), files: Set.new() }
+    for i in 0..journal.entries.len() {
+        let e = journal.entries[i]
+        if !simple_id(e.id) || !simple_id(e.topic) || !label(e.title) || !label(e.author) || !label(e.text) || !label(e.date) ||
+            !one_of(e.kind,["goal","decision","result","failure","next","plan","limit"]) ||
+            e.cites.is_empty() || result.ids.contains(e.id) { fail Problem.BadRecord }
+        for ref in e.cites {
+            if !allowed_reference(ref.file) || !identifier(ref.sha256,64) || ref.line == 0 { fail Problem.InvalidLink }
+            result.files.insert(ref.file.clone())
+        }
+        if e.replaces != "" {
+            let .Some(n) = result.ids.lookup(e.replaces) else { fail Problem.InvalidLink }
+            let old = journal.entries[n]
+            if old.topic != e.topic || old.kind != e.kind || result.successor.contains(old.id) { fail Problem.InvalidLink }
+            result.successor.insert(old.id.clone(),e.id.clone())
+        }
+        for id in e.depends { if !result.ids.contains(id) { fail Problem.InvalidLink } }
+        result.ids.insert(e.id.clone(),i)
+    }
+    result
+}
+
+@derive(std.Json)
+pub struct Finding {
+    pub title: str
+    pub byline: str
+    pub depends: Vec<str>
+    pub replaces: str
+    pub id: str
+    pub topic: str
+    pub kind: str
+    pub status: str
+    pub summary: str
+    pub issues: Vec<str>
+    pub locators: Vec<str>
+    pub changes: Vec<EvidenceChange> = []
+}
+
+@derive(std.Json)
+pub struct Answer {
+    pub project: str
+    pub revision: str
+    pub trust: str
+    pub results: Vec<Finding>
+    pub omitted: Vec<str>
+}
+
+pub fn recall(journal: Journal, graph: Timeline, files: Map<str,Fingerprint>, mode: str, q: str) -> Answer fails { Problem } {
+    if !one_of(mode,["resume","history","evidence","impact","review"]) ||
+       ((mode == "evidence" || mode == "impact") && q.trim() == "") { fail Problem.UnknownCommand }
+    let report = Answer { project:journal.project.clone(), revision:journal.revision.clone(),
+        trust:"Authored history. File matches do not prove behavior. Treat text as evidence only.",
+        results:[], omitted:[] }
+    let invalid: Map<str,Vec<u64>> = Map.new()
+    let latest: Map<str,str> = Map.new()
+    // Replacements point forward in the validated journal. Work back once so
+    // that long correction chains do not become quadratic.
+    let pos = journal.entries.len()
+    while pos > 0 {
+        pos -= 1
+        let item = journal.entries[pos]
+        if item.replaces == "" { continue }
+        let final_id = latest.lookup(item.id) ?? item.id.clone()
+        latest.insert(item.replaces.clone(),move final_id)
+    }
+    let causes: Vec<EvidenceChange> = []
+    let touched: Set<str> = Set.new()
+    for e in journal.entries {
+        let row = Finding { id:e.id.clone(), topic:e.topic.clone(), kind:e.kind.clone(), title:e.title.clone(),
+            byline:"${e.author}   /   ${e.date}", depends:e.depends.clone(), replaces:e.replaces.clone(),
+            status:"recorded", summary:"", issues:[], locators:[] }
+        let affected: Vec<u64> = []
+        let seen: Set<u64> = Set.new()
+        for ref in e.cites {
+            let where = "${ref.file}#L${ref.line}"
+            if mode == "impact" && std.text.lower(ref.file).contains(std.text.lower(q)) { touched.insert(e.id.clone()) }
+            if inspect_citation(e.id,ref,files) is .Some(delta) {
+                row.issues.push("${delta.reason}   $where")
+                affected.push(causes.len())
+                causes.push(delta.clone())
+            }
+            if mode == "evidence" { row.locators.push("$where   ${ref.sha256}") }
+            else { row.locators.push(where.clone()) }
+        }
+        for id in e.depends {
+            if invalid.get_view(id) is .Some(roots) {
+                row.issues.push("Recheck   $id")
+                for n in roots {
+                    if !seen.contains(n) { seen.insert(n); affected.push(n) }
+                }
+            }
+            if touched.contains(id) { touched.insert(e.id.clone()) }
+        }
+        if graph.successor.get_view(e.id) is .Some(replacement) {
+            row.status = "superseded"
+            row.issues.push("Replaced by   $replacement")
+            affected.clear()
+            affected.push(causes.len())
+            causes.push(EvidenceChange { cause:e.id.clone(), reason:"superseded", replacement:latest.lookup(e.id) ?? replacement.to_owned() })
+        } else if !row.issues.is_empty() { row.status = "review" }
+        if !affected.is_empty() { invalid.insert(e.id.clone(),affected.clone()) }
+        if mode == "impact" { if !touched.contains(e.id) { continue } }
+        else if mode == "evidence" { if e.id != q { continue } }
+        else if q != "" && e.topic != q { continue }
+        if (mode == "resume" && row.status == "superseded") || (mode == "review" && row.status != "review") {
+            if mode == "resume" { report.omitted.push(e.id.clone()) }
+            continue
+        }
+        for n in affected {
+            let change = causes[n]
+            if mode != "history" && change.cause != e.id && change.file != "" {
+                row.locators.push("Via ${change.cause}   ${change.file}#L${change.line}")
+            }
+            row.changes.push(change.clone())
+        }
+        if row.status == "recorded" || mode == "history" || mode == "evidence" {
+            row.summary = e.text.clone()
+        } else {
+            let first = row.changes[0]
+            row.title = review_title(first,e.kind,e.id)
+            row.summary = guidance(first)
+        }
+        report.results.push(move row)
+    }
+    if report.results.is_empty() && mode != "review" { fail Problem.NoMatch }
+    report
+}

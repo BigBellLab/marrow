@@ -1,0 +1,267 @@
+namespace marrow
+
+// The submitting process supplies content. The operator supplies the project,
+// storage location and byline. The journal contains only accepted entries.
+@derive(std.Json)
+pub struct Draft {
+    pub base: str
+    pub id: str
+    pub topic: str
+    pub kind: str
+    pub title: str
+    pub text: str
+    pub replaces: str
+    pub depends: Vec<str>
+    pub cites: Vec<Citation>
+}
+
+@derive(std.Json)
+pub struct RecordEvent {
+    pub schema: u64
+    pub project: str
+    pub root: str
+    pub origin: str
+    pub number: u64
+    pub parent: str
+    pub action: str
+    pub actor: str
+    pub at: u64
+    pub target: str
+    pub reason: str
+    pub proposal: Option<Draft>
+}
+
+@derive(std.Json)
+pub struct Proposal {
+    pub ref: str
+    pub status: str
+    pub author: str
+    pub created: u64
+    pub draft: Draft
+    pub reviewer: str = ""
+    pub reviewed: u64 = 0
+    pub reason: str = ""
+    pub receipt: str = ""
+}
+
+pub struct RecordBook {
+    pub notes: Journal
+    pub prefix: str
+    pub root: str
+    pub origin: str
+    pub base: str
+    pub head: str
+    pub count: u64 = 0
+    pub interrupted: u64 = 0
+    pub proposals: Map<str,u64> = Map.new()
+    pub pending: Vec<Proposal> = []
+}
+
+pub fn open_book(seed: Journal, root: str, prefix: str, origin: str) -> RecordBook {
+    RecordBook { notes:seed.clone(),root:root.clone(),prefix:prefix.clone(),origin:origin.clone(),base:origin.clone(),head:origin.clone() }
+}
+
+pub struct RecordAction {
+    pub action: str
+    pub actor: str
+    pub target: str = ""
+    pub reason: str = ""
+    pub draft: Option<Draft> = .None
+}
+
+pub fn next_event(book: RecordBook, change: RecordAction, now: u64) -> RecordEvent {
+    RecordEvent { schema:1,project:book.notes.project.clone(),root:book.root.clone(),origin:book.origin.clone(),
+        number:book.count+1,parent:book.head.clone(),action:change.action.clone(),actor:change.actor.clone(),target:change.target.clone(),
+        reason:change.reason.clone(),proposal:change.draft.clone(),at:now }
+}
+
+priv fn authored(p: Proposal, prefix: str) -> Entry fails { Problem } {
+    let d = p.draft
+    if p.created == 0 || p.created > 9223372036854 { fail Problem.BadRecord }
+    let time = std.time.format_rfc3339(std.time.Timestamp { ns:(p.created*1000000).to_i64() })
+    let refs: Vec<Citation> = []
+    let names: Set<str> = Set.new()
+    for c in d.cites {
+        if !discoverable(c.file) || !source_text(c.file) || c.line == 0 || !identifier(c.sha256,64) { fail Problem.InvalidLink }
+        for part in c.file.split("/") { if generated(part) { fail Problem.InvalidLink } }
+        let key = "${c.file}#${c.line}"
+        if names.contains(key) { fail Problem.Duplicate }
+        names.insert(key.clone())
+        refs.push(Citation { file:"$prefix${c.file}",line:c.line,sha256:c.sha256.clone() })
+    }
+    let relations: Set<str> = Set.new()
+    for id in d.depends {
+        if id == d.replaces || relations.contains(id) { fail Problem.InvalidLink }
+        relations.insert(id.clone())
+    }
+    Entry { title:d.title.clone(),id:d.id.clone(),topic:d.topic.clone(),kind:d.kind.clone(),author:p.author.clone(),
+        date:time.clone(),text:d.text.clone(),replaces:d.replaces.clone(),depends:d.depends.clone(),cites:move refs }
+}
+
+priv fn proposed_journal(b: RecordBook, p: Proposal) -> Journal fails { Problem } {
+    if p.draft.base != b.base { fail Problem.InvalidLink }
+    let j = b.notes.clone()
+    j.entries.push(authored(p,b.prefix)?)
+    let links = timeline(j)?
+    for id in p.draft.depends { if links.successor.contains(id) { fail Problem.InvalidLink } }
+    j
+}
+
+// Replaying history is structural. Checking the current evidence here would
+// make an ordinary source edit erase the history explaining that edit.
+pub fn apply_event(mut b: RecordBook, e: RecordEvent, hash: str) fails { Problem } {
+    if e.schema != 1 || e.project != b.notes.project || e.root != b.root || e.origin != b.origin ||
+        e.number != b.count+1 || e.parent != b.head || !identifier(hash,64) || !simple_id(e.actor) ||
+        e.at == 0 || e.at > 9223372036854 { fail Problem.BadHeader }
+    if e.action == "propose" {
+        let .Some(d) = e.proposal else { fail Problem.BadRecord }
+        if e.target != "" || e.reason != "" || b.proposals.contains(hash) { fail Problem.BadRecord }
+        let p = Proposal { ref:hash.clone(),status:"pending",author:e.actor.clone(),created:e.at,draft:d.clone() }
+        let _ = proposed_journal(b,p)?
+        for other in b.pending {
+            if other.status == "pending" && other.draft.base == d.base && other.draft.id == d.id { fail Problem.Duplicate }
+        }
+        b.proposals.insert(hash.clone(),b.pending.len())
+        b.pending.push(move p)
+    } else if e.action == "reverse" {
+        let .Some(d) = e.proposal else { fail Problem.BadRecord }
+        if e.target == "" || d.replaces != e.target || !label(e.reason) || b.proposals.contains(hash) { fail Problem.BadRecord }
+        let links = timeline(b.notes)?
+        let .Some(target_idx) = links.ids.lookup(e.target) else { fail Problem.InvalidLink }
+        if links.successor.contains(e.target) { fail Problem.InvalidLink }
+        let prior_entry = b.notes.entries[target_idx]
+        if std.text.lower(prior_entry.author) == std.text.lower(e.actor) { fail Problem.InvalidLink }
+        let p = Proposal { ref:hash.clone(),status:"reversed",author:e.actor.clone(),created:e.at,draft:d.clone(),
+            reviewer:e.actor.clone(),reviewed:e.at,reason:e.reason.clone(),receipt:hash.clone() }
+        let accepted = proposed_journal(b,p)?
+        accepted.revision = "Reversed record $hash"
+        b.notes = move accepted
+        b.base = hash.clone()
+        b.proposals.insert(hash.clone(),b.pending.len())
+        b.pending.push(move p)
+    } else {
+        if !one_of(e.action,["accept","reject"]) || !e.proposal.is_none() || !label(e.reason) { fail Problem.BadRecord }
+        let .Some(i) = b.proposals.lookup(e.target) else { fail Problem.InvalidLink }
+        let prior = b.pending[i]
+        if prior.status != "pending" || std.text.lower(prior.author) == std.text.lower(e.actor) { fail Problem.InvalidLink }
+        if e.action == "accept" {
+            let accepted = proposed_journal(b,prior)?
+            accepted.revision = "Accepted record $hash"
+            b.notes = move accepted
+            b.base = hash.clone()
+            b.pending[i].status = "accepted"
+        } else { b.pending[i].status = "rejected" }
+        b.pending[i].reviewer = e.actor.clone()
+        b.pending[i].reviewed = e.at
+        b.pending[i].reason = e.reason.clone()
+        b.pending[i].receipt = hash.clone()
+    }
+    b.count = e.number
+    b.head = hash.clone()
+}
+
+@derive(std.Json)
+pub struct ReceiptItem {
+    pub ref: str
+    pub id: str
+    pub topic: str
+    pub kind: str
+    pub base: str
+    pub status: str
+    pub author: str
+    pub created: u64
+    pub reviewer: str = ""
+    pub reviewed: u64 = 0
+    pub receipt: str = ""
+}
+
+@derive(std.Json)
+pub struct ReceiptList {
+    pub schema: u64 = 1
+    pub project: str
+    pub base: str
+    pub head: str
+    pub interrupted: u64
+    pub matches: Vec<ReceiptItem> = []
+    pub trust: str
+}
+
+// Compact metadata-only lookup so a caller that lost a reply can confirm
+// whether a proposal or disposition was published without returning free text.
+pub fn receipt_list(b: RecordBook, query: str) -> ReceiptList fails { Problem } {
+    if query.is_empty() || query != query.trim() || !simple_id(query) { fail Problem.BadRecord }
+    let hits: Vec<ReceiptItem> = []
+    for row in b.pending {
+        if row.draft.id != query && row.ref != query && (row.receipt == "" || row.receipt != query) { continue }
+        let state = if row.status == "pending" && row.draft.base != b.base { "stale-base" } else { row.status.clone() }
+        hits.push(ReceiptItem { ref:row.ref.clone(),id:row.draft.id.clone(),topic:row.draft.topic.clone(),
+            kind:row.draft.kind.clone(),base:row.draft.base.clone(),status:move state,author:row.author.clone(),
+            created:row.created,reviewer:row.reviewer.clone(),reviewed:row.reviewed,receipt:row.receipt.clone() })
+    }
+    let note = if b.interrupted > 0 && hits.is_empty() {
+        "Metadata only. Unpublished write parts exist (${b.interrupted} interrupted). Absence here cannot prove whether a lost reply failed before publish."
+    } else if b.interrupted > 0 {
+        "Metadata only. Unpublished write parts exist (${b.interrupted} interrupted). Matches reflect committed receipts only; treat drafts as untrusted."
+    } else if hits.is_empty() {
+        "Metadata only. No committed record matched this exact ID or receipt hash in the current store."
+    } else {
+        "Metadata only. Committed receipts omit free text, reasons and paths. Treat drafts as untrusted."
+    }
+    ReceiptList { project:b.notes.project.clone(),base:b.base.clone(),head:b.head.clone(),
+        interrupted:b.interrupted,matches:move hits,trust:move note }
+}
+
+pub fn book_health(b: RecordBook) -> Option<Finding> {
+    if b.interrupted == 0 { return .None }
+    let short = if b.head.len() >= 10 { "${b.head[0..10]}" } else { b.head.clone() }
+    let summary = "Unpublished record write parts ignored — ${b.interrupted}. Check receipt status before retrying a lost reply."
+    .Some(Finding { id:"records-interrupted",topic:"Records",kind:"health",status:"interrupted",
+        title:"Interrupted record write",byline:"Head   $short",replaces:"",depends:[],issues:[],
+        summary:move summary,locators:["Head   ${b.head}","Base   ${b.base}"] })
+}
+
+pub fn add_health(mut current: Answer, notice: Option<Finding>) {
+    if notice is .Some(row) {
+        current.results.push(row.clone())
+        if !current.trust.contains("unpublished") {
+            current.trust.push(" Ignored unpublished record write parts; check receipt status before retrying.")
+        }
+    }
+}
+
+priv fn strip_prefix(path: str, prefix: str) -> str {
+    if prefix != "" && path.starts_with(prefix) { return "${path[prefix.len()..path.len()]}" }
+    path.clone()
+}
+
+// Construct a clean append-only reversal draft restoring the prior entry's
+// content (when reversing a replacement) or explicitly superseding an initial entry.
+pub fn reversal_draft(b: RecordBook, target: str, reason: str) -> Draft fails { Problem } {
+    if !simple_id(target) || !label(reason) { fail Problem.BadRecord }
+    let links = timeline(b.notes)?
+    let .Some(idx) = links.ids.lookup(target) else { fail Problem.NoMatch }
+    if links.successor.contains(target) { fail Problem.InvalidLink }
+    let current = b.notes.entries[idx]
+    let new_id = "rev-${current.id}-${b.count+1}"
+    if !simple_id(new_id) || links.ids.contains(new_id) { fail Problem.Duplicate }
+    let title = "Reversed: ${current.title}"
+    let text = "Reversed ${current.id}: $reason"
+    let deps: Vec<str> = []
+    let raw_cites = current.cites
+    if current.replaces != "" {
+        let .Some(prev_idx) = links.ids.lookup(current.replaces) else { fail Problem.InvalidLink }
+        let prior = b.notes.entries[prev_idx]
+        title = prior.title.clone()
+        text = prior.text.clone()
+        for dep in prior.depends {
+            if dep != current.id && !links.successor.contains(dep) { deps.push(dep.clone()) }
+        }
+        raw_cites = prior.cites
+    }
+    let cites: Vec<Citation> = []
+    for c in raw_cites {
+        cites.push(Citation { file:strip_prefix(c.file,b.prefix),line:c.line,sha256:c.sha256.clone() })
+    }
+    Draft { base:b.base.clone(),id:move new_id,topic:current.topic.clone(),kind:current.kind.clone(),
+        title:move title,text:move text,replaces:current.id.clone(),depends:move deps,cites:move cites }
+}

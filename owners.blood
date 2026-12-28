@@ -1,0 +1,233 @@
+namespace marrow
+
+// Canonical Ownership Guard:
+// Tracks canonical owners per subsystem/capability and warns before creating
+// or after introducing a parallel file that duplicates an existing owner.
+
+@derive(std.Json)
+pub struct OwnerEntry {
+    pub capability: str
+    pub canonical_path: str
+    pub symbol_count: u64
+    pub status: str
+    pub peers: Vec<str> = []
+    pub shared_symbols: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct OwnerReport {
+    pub schema: u64 = 1
+    pub project: str
+    pub total_capabilities: u64
+    pub duplicate_risks: u64
+    pub owners: Vec<OwnerEntry> = []
+    pub trust: str = "Static ownership inference from files and symbols. Extend canonical owners or explicitly record a replacement decision."
+}
+
+@derive(std.Json)
+pub struct OwnerCheck {
+    pub schema: u64 = 1
+    pub project: str
+    pub proposed: str
+    pub normalized_capability: str
+    pub verdict: str
+    pub guidance: str
+    pub matching_owners: Vec<OwnerEntry> = []
+}
+
+priv fn is_test_path(path: str) -> bool {
+    let low = std.text.ascii_lower_str(path)
+    low.ends_with("_tests.blood") || low.ends_with("_test.blood") || low.ends_with(".test.ts") ||
+        low.ends_with(".spec.ts") || low.ends_with(".test.tsx") || low.ends_with("_test.py") ||
+        low.ends_with("_tests.rs") || low.contains("/tests/") || low.starts_with("tests/") ||
+        low.contains("/test_") || file_title(low).starts_with("test_")
+}
+
+priv fn strip_ext(name: str) -> str {
+    let parts = name.split(".")
+    if parts.len() <= 1 { return name.clone() }
+    let stem = parts[0].clone()
+    if parts.len() >= 3 && one_of(parts[parts.len()-2],["test","spec","d"]) {
+        return std.text.join(parts.slice(0,parts.len()-2),".")
+    }
+    stem
+}
+
+priv fn capability_tokens(path: str) -> Vec<str> {
+    let low = std.text.ascii_lower_str(path).replace("\\","/").replace("-","_")
+    let leaf = strip_ext(file_title(low))
+    let raw = leaf.split("_")
+    let out: Vec<str> = []
+    let filler: Vec<str> = ["new","alt","v2","v3","next","legacy","old","copy","temp","tmp","extra","custom","local","helper","helpers","util","utils","mod","index","main","lib","app","src","tests","test","spec"]
+    for tok in raw {
+        if tok.len() >= 3 && !one_of(tok,filler) && !out.contains(tok) {
+            out.push(tok.clone())
+        }
+    }
+    if out.is_empty() && !leaf.is_empty() && !one_of(leaf,["index","mod","main","lib"]) {
+        out.push(leaf.clone())
+    }
+    if out.is_empty() {
+        let segs = low.split("/")
+        if segs.len() >= 2 {
+            let parent = segs[segs.len()-2]
+            if !parent.is_empty() && !one_of(parent,["src","packages","apps","lib"]) { out.push(parent.clone()) }
+        }
+    }
+    out
+}
+
+pub fn capability_key(path: str) -> str {
+    let toks = capability_tokens(path)
+    if toks.is_empty() { return strip_ext(file_title(std.text.ascii_lower_str(path))) }
+    toks[toks.len()-1].clone()
+}
+
+pub fn build_owner_report(project: str, tree: Tree, graph: CodeGraph, query: str) -> OwnerReport {
+    let sym_counts: Map<str,u64> = Map.new()
+    let sym_files: Map<str,Vec<str>> = Map.new()
+    for sp in graph.spots {
+        if sp.kind == "test" || sp.kind == "section" || sp.kind == "config" { continue }
+        let cur = sym_counts.lookup(sp.file) ?? 0u64
+        sym_counts.insert(sp.file.clone(),cur + 1)
+        let list = sym_files.lookup(sp.label) ?? []
+        if !list.contains(sp.file) {
+            list.push(sp.file.clone())
+            sym_files.insert(sp.label.clone(),move list)
+        }
+    }
+    let groups: Map<str,Vec<str>> = Map.new()
+    let keys: Vec<str> = []
+    for n in tree.paths {
+        if n.state != "source" || is_test_path(n.path) { continue }
+        if !can_read_code(n.path) || is_markdown(n.path) || is_config_file(n.path) { continue }
+        let cap = capability_key(n.path)
+        if cap.is_empty() { continue }
+        let files = groups.lookup(cap) ?? []
+        if files.is_empty() { keys.push(cap.clone()) }
+        if !files.contains(n.path) { files.push(n.path.clone()) }
+        groups.insert(cap.clone(),move files)
+    }
+    keys.sort()
+    let needle = std.text.lower(query.trim())
+    let owners: Vec<OwnerEntry> = []
+    let dup_risks = 0u64
+    for cap in keys {
+        let files = groups.lookup(cap) ?? []
+        if files.is_empty() { continue }
+        // Pick canonical owner: highest symbol count, tie-break by shortest path.
+        let best = files[0].clone()
+        let best_syms = sym_counts.lookup(best) ?? 0u64
+        for f in files {
+            let sc = sym_counts.lookup(f) ?? 0u64
+            if sc > best_syms || (sc == best_syms && f.len() < best.len()) {
+                best = f.clone()
+                best_syms = sc
+            }
+        }
+        let peers: Vec<str> = []
+        for f in files { if f != best { peers.push(f.clone()) } }
+        let shared: Vec<str> = []
+        for sp in graph.spots {
+            if sp.file != best || sp.kind == "test" { continue }
+            if sym_files.lookup(sp.label) is .Some(holders) {
+                if holders.len() > 1 {
+                    for p in peers {
+                        if holders.contains(p) && !shared.contains(sp.label) {
+                            shared.push(sp.label.clone())
+                        }
+                    }
+                }
+            }
+        }
+        let status = if !shared.is_empty() { "duplicate-risk" }
+            else if peers.len() >= 2 { "contested" }
+            else { "canonical" }
+        if status != "canonical" { dup_risks += 1 }
+        if needle != "" && !std.text.lower(cap).contains(needle) && !std.text.lower(best).contains(needle) {
+            let peer_hit = for p in peers { if std.text.lower(p).contains(needle) { break true } } else { false }
+            if !peer_hit { continue }
+        }
+        owners.push(OwnerEntry { capability:cap.clone(),canonical_path:move best,symbol_count:best_syms,
+            status:move status,peers:move peers,shared_symbols:move shared })
+    }
+    OwnerReport { project:project.clone(),total_capabilities:owners.len(),duplicate_risks:dup_risks,owners:move owners }
+}
+
+pub fn check_proposed_owner(project: str, tree: Tree, graph: CodeGraph, proposed: str) -> OwnerCheck fails { Problem } {
+    let clean = proposed.trim().replace("\\","/")
+    if clean.is_empty() || !label(clean) { fail Problem.BadRecord }
+    let report = build_owner_report(project,tree,graph,"")
+    let norm = capability_key(clean)
+    let want_tokens = capability_tokens(clean)
+    let matches: Vec<OwnerEntry> = []
+    let exact_same = false
+    for o in report.owners {
+        if canonical_name(o.canonical_path) == canonical_name(clean) {
+            exact_same = true
+            matches.push(o.clone())
+            continue
+        }
+        let hit = o.capability == norm
+        if !hit {
+            let o_toks = capability_tokens(o.canonical_path)
+            for t in want_tokens {
+                if t.len() >= 4 && (o.capability == t || o_toks.contains(t)) { hit = true; break }
+            }
+        }
+        if hit { matches.push(o.clone()) }
+    }
+    if exact_same {
+        return OwnerCheck { project:project.clone(),proposed:move clean,normalized_capability:move norm,
+            verdict:"extend-existing",
+            guidance:"Target path is already the canonical owner. Extend it directly rather than creating a parallel file.",
+            matching_owners:move matches }
+    }
+    if !matches.is_empty() {
+        let primary = matches[0].canonical_path
+        return OwnerCheck { project:project.clone(),proposed:move clean,normalized_capability:move norm,
+            verdict:"duplicate-warning",
+            guidance:"Potential duplicate owner for capability '$norm'. Existing canonical owner is $primary. Extend $primary or record an explicit replacement decision.",
+            matching_owners:move matches }
+    }
+    OwnerCheck { project:project.clone(),proposed:move clean,normalized_capability:move norm,
+        verdict:"allow",
+        guidance:"No existing canonical owner overlaps capability '$norm'. Safe to introduce as a new canonical owner.",
+        matching_owners:[] }
+}
+
+pub fn owners_answer(report: OwnerReport) -> Answer {
+    let rows: Vec<Finding> = []
+    for o in report.owners {
+        let locs: Vec<str> = ["Canonical   ${o.canonical_path}"]
+        for p in o.peers { locs.push("Peer   $p") }
+        for s in o.shared_symbols { locs.push("Duplicate symbol   $s") }
+        let issues: Vec<str> = []
+        if o.status == "duplicate-risk" { issues.push("Duplicate symbol(s) across parallel modules") }
+        else if o.status == "contested" { issues.push("Multiple modules share capability '${o.capability}'") }
+        let body = if o.peers.is_empty() {
+            "Sole canonical owner (${o.symbol_count} symbols)."
+        } else {
+            "Canonical owner (${o.symbol_count} symbols) with ${o.peers.len()} peer file(s); ${o.shared_symbols.len()} overlapping symbol(s)."
+        }
+        let st = if o.status == "canonical" { "recorded" } else { "review" }
+        rows.push(Finding { id:"owner-${o.capability}",topic:"Ownership",kind:"owner",status:move st,
+            title:"${o.capability}   ->   ${o.canonical_path}",summary:move body,
+            byline:"Canonical ownership guard   /   ${o.status}",replaces:"",depends:[],issues:move issues,locators:move locs })
+    }
+    Answer { project:report.project.clone(),revision:"Capabilities ${report.total_capabilities}   /   ${report.duplicate_risks} overlap risk(s)",
+        trust:report.trust.clone(),results:move rows,omitted:[] }
+}
+
+pub fn owner_check_answer(c: OwnerCheck) -> Answer {
+    let locs: Vec<str> = ["Proposed   ${c.proposed}","Capability   ${c.normalized_capability}"]
+    for m in c.matching_owners { locs.push("Existing owner   ${m.canonical_path} (${m.capability})") }
+    let issues: Vec<str> = if c.verdict == "duplicate-warning" { ["Overlaps existing canonical owner"] } else { [] }
+    let st = if c.verdict == "duplicate-warning" { "review" } else { "recorded" }
+    let row = Finding { id:"owner-check-${c.normalized_capability}",topic:"Ownership",kind:"owner-check",status:move st,
+        title:"Owner check (${c.verdict}): ${c.proposed}",summary:c.guidance.clone(),
+        byline:"Canonical ownership guard",replaces:"",depends:[],issues:move issues,locators:move locs }
+    Answer { project:c.project.clone(),revision:"Pre-creation check   /   ${c.verdict}",
+        trust:"Deterministic ownership check. Extend existing owners or record a replacement decision before adding parallel files.",
+        results:[move row],omitted:[] }
+}

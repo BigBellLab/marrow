@@ -1,0 +1,88 @@
+namespace marrow
+
+// Store parsed names and lines for the current client only. The shared
+// persistent inventory is still metadata-only. Discard on access failure.
+pub struct CodeSession {
+    pub root: str = ""
+    pub stamp: str = ""
+    pub units: Vec<ParsedUnit> = []
+    pub parsed: u64 = 0
+    pub reused: u64 = 0
+}
+
+priv fn can_read_code(path: str) -> bool {
+    let low = std.text.ascii_lower_str(path)
+    low.ends_with(".blood") || is_ts_js(low) || low.ends_with(".c") || low.ends_with(".rs") ||
+        low.ends_with(".py") || low.ends_with(".sql") || is_markdown(low) || is_config_file(low)
+}
+
+priv fn read_unit(root: str, item: Node) -> ParsedUnit needs { FileReader } fails { Problem } {
+    if !discoverable(item.path) || !can_read_code(item.path) || item.state != "source" { fail Problem.InvalidLink }
+    let bytes = std.bytes.Bytes.zeroed(item.size)
+    let checked: Option<Fingerprint> = try file_status(root,item.path,mut bytes,item.size)
+    let .Some(fresh) = checked else { fail Problem.Incomplete }
+    if fresh.current != item.digest || bytes.len() != item.size { fail Problem.Incomplete }
+    let text: Option<str> = try bytes.into_str()
+    let .Some(raw) = text else { fail Problem.BadRecord }
+    parse_unit(item.path,item.digest,raw)?
+}
+
+priv fn linked_code(root: str, index: ReadIndex, mut session: CodeSession) -> CodeGraph
+    needs { FileReader } fails { Problem } {
+    let old: Map<str,u64> = Map.new()
+    if session.root == index.tree.root {
+        for i in 0..session.units.len() { old.insert(session.units[i].path.clone(),i) }
+    }
+    let next = CodeSession { root:index.tree.root.clone(),stamp:index.head.clone() }
+    let omitted: Vec<str> = []
+    let other = 0u64
+    for f in index.tree.paths {
+        if !can_read_code(f.path) {
+            if uncertain_state(f.state) { omitted.push(f.path.clone()) } else { other += 1 }
+            continue
+        }
+        if f.state != "source" { omitted.push(f.path.clone()); continue }
+        if old.lookup(f.path) is .Some(i) {
+            if session.units[i].digest == f.digest {
+                next.units.push(session.units[i].clone())
+                next.reused += 1
+                continue
+            }
+        }
+        let source: Option<ParsedUnit> = try read_unit(root,f)
+        if source is .Some(parsed) {
+            next.parsed += 1
+            next.units.push(parsed.clone())
+        } else { omitted.push(f.path.clone()) }
+    }
+    let graph = link_units(next.units)?
+    graph.skipped = other
+    for path in omitted { graph.partial.push(path.clone()) }
+    graph.partial.sort()
+    session = move next
+    graph
+}
+
+priv fn code_record(s: Workspace, index: ReadIndex, mut session: CodeSession, mode: str, query: str) -> Answer
+    needs { FileReader } fails { Problem } {
+    let graph = linked_code(s.source,index,mut session)?
+    code_answer(graph,mode,query,CodeContext { project:s.project.clone(),revision:"Revision ${index.number}   /   ${index.head}" })?
+}
+
+priv fn load_graph(project: LocalProject, mut session: CodeSession, mode: str, query: str) -> Answer
+    needs { FileReader, Folder, std.sys.Fs } fails { Problem, std.Malformed, std.json.Bad } {
+    let .Some(s) = project.workspace else { fail Problem.UnknownCommand }
+    if has_notes(project) {
+        let j = read_grant(project)?
+        if j.project != s.project { fail Problem.BadHeader }
+    }
+    let data = current_observation(s)?
+    let answer = code_record(s,data.index,mut session,mode,query)?
+    if root_token(s.source)? != data.index.tree.root { fail Problem.InvalidLink }
+    if data.preview != "" {
+        answer.revision = live_revision(data)
+        answer.trust.push(" Live differences from the saved revision. Nothing was written.")
+        session.stamp = data.preview.clone()
+    }
+    answer
+}

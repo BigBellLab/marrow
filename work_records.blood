@@ -1,0 +1,101 @@
+namespace marrow
+
+priv fn summary_row(id: str, label: str, refs: Vec<str>, title: str, body: str, by: str) -> Finding {
+    Finding { title:title.clone(),id:id.clone(),topic:"Workspace",kind:"file",status:label.clone(),
+        summary:body.clone(),locators:refs.clone(),byline:by.clone(),replaces:"",depends:[],issues:[] }
+}
+
+priv fn file_title(path: str) -> str {
+    let segments = path.split("/")
+    segments[segments.len()-1].clone()
+}
+
+priv fn node_summary(n: Node) -> str {
+    if n.state == "source" {
+        let lines = if n.lines == 1 { "1 line" } else { "${n.lines} lines" }
+        return "$lines   /   ${n.size} bytes. Content fingerprint checked at this revision."
+    }
+    if n.state == "reference" { return "${n.size} bytes. Metadata only. Contents were not analyzed." }
+    if n.state == "link" { return "Linked location. Marrow stayed within the approved folder." }
+    if n.state == "excluded" { return "Generated directory. Its contents are outside this scan." }
+    "Check access and run a full refresh. This part of the project could not be verified."
+}
+
+priv fn change_summary(d: TreeChange) -> str {
+    if d.status == "added" { return "New in the approved folder. Inspect the source before linking it to a requirement." }
+    if d.status == "edited" { return "File contents changed. Recheck related findings before using them." }
+    if d.status == "moved" { return "The same file identity and contents were found here. Check references to ${d.from}." }
+    if d.status == "left-scope" { return "No longer visible here. The file may have moved outside the approved folder." }
+    if d.status == "replaced" { return "A different file identity now holds matching contents at this path." }
+    "Inspect the path and its permissions before relying on the latest observation."
+}
+
+pub fn workspace_record(data: Observed, mode: str, query: str) -> Answer fails { Problem } {
+    if !one_of(mode,["coverage","changes","files","gaps"]) { fail Problem.UnknownCommand }
+    let store = data.index
+    let tree = store.tree
+    let live = data.preview != ""
+    let version = if live { live_revision(data) } else { "Revision ${store.number}   /   ${store.head[0..10]}" }
+    if store.observed > 9223372036854 { fail Problem.BadRecord }
+    let time = std.time.format_rfc3339(std.time.Timestamp { ns:(store.observed*1000000).to_i64() })
+    let byline = if live { "Live   /   compared to revision ${store.number}" }
+        else { "Saved   /   ${time[0..10]}   ${time[11..19]} UTC" }
+    let a = Answer { project:tree.project.clone(),revision:version.clone(),results:[],omitted:[],
+        trust:read_notice(data) }
+    let needle = std.text.lower(query.trim())
+    if mode == "coverage" {
+        let source = 0u64
+        let references = 0u64
+        let gaps = 0u64
+        let skipped = 0u64
+        for item in tree.paths {
+            if item.state == "source" { source += 1 }
+            else if item.state == "reference" { references += 1 }
+            else if uncertain_state(item.state) { gaps += 1 }
+            else { skipped += 1 }
+        }
+        let counts = "$source files checked across ${tree.folders} folders."
+        if references > 0 { counts.push(" $references metadata only.") }
+        if gaps > 0 { counts.push(" $gaps unavailable.") }
+        if skipped > 0 { counts.push(" $skipped excluded or linked.") }
+        if tree.withheld > 0 { counts.push(" ${tree.withheld} private entries withheld.") }
+        if references + gaps + skipped + tree.withheld == 0 { counts.push(" Every file in this scope was readable.") }
+        let health = if gaps > 0 || data.pending > 0 { "partial" } else if live { "live" } else { "indexed" }
+        let title = if live && store.delta.changes.is_empty() { "Folder or coverage changes since last save" }
+            else if live && store.delta.changes.len() == 1 { "One change since last save" }
+            else if live { "${store.delta.changes.len()} changes since last save" }
+            else if store.number == 1 { "First scan saved" }
+            else if store.delta.changes.len() == 1 { "One file changed" }
+            else { "${store.delta.changes.len()} changes in the last update" }
+        let keys: Vec<str> = ["Root   ${tree.root}","Index   ${store.head}","Git markers   ${tree.repositories.len()}"]
+        if live { keys.push("Live comparison   ${data.preview}") }
+        a.results.push(summary_row("workspace",health,keys,title,counts,byline))
+        if data.pending > 0 {
+            a.results.push(summary_row("pending","interrupted",[],"Unfinished update",
+                "Unpublished index files ignored here — ${data.pending}. Use the last verified revision as the baseline.",byline))
+        }
+        for repo in tree.repositories {
+            a.results.push(summary_row("git/$repo","repository",[repo.clone()],"$repo","Git marker found. Active branch and worktree are not verified.",byline))
+        }
+    } else if mode == "changes" {
+        for d in store.delta.changes {
+            if needle != "" && !std.text.lower(d.path).contains(needle) && !std.text.lower(d.from).contains(needle) { continue }
+            let refs: Vec<str> = [d.path.clone()]
+            if d.from != "" { refs.push("From   ${d.from}") }
+            if d.before != "" { refs.push("Earlier   ${d.before}") }
+            if d.after != "" { refs.push("Current   ${d.after}") }
+            a.results.push(summary_row(d.path,d.status,refs,file_title(d.path),change_summary(d),byline))
+        }
+    } else {
+        for row in tree.paths {
+            if mode == "gaps" && row.state == "source" { continue }
+            if needle != "" && !std.text.lower(row.path).contains(needle) { continue }
+            let refs: Vec<str> = [row.path.clone()]
+            if row.identity != "" { refs.push("File   ${row.identity}") }
+            if row.digest != "" { refs.push("SHA-256   ${row.digest}") }
+            a.results.push(summary_row(row.path,row.state,refs,file_title(row.path),node_summary(row),byline))
+        }
+    }
+    a
+}
+

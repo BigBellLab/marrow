@@ -1,0 +1,85 @@
+namespace marrow
+
+priv fn edited_pair() -> Tree {
+    let t = sample_tree()
+    t.paths.push(sample_file("main.blood","0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"))
+    t.paths.push(sample_file("other.ts","ff23456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"))
+    t.paths[1].identity = "9-19"
+    t
+}
+
+test "one edit stores only one row and replay gives the same comparison" {
+    let t = edited_pair()
+    let data = empty_index(t.project,t.root)
+    let layer = make_layer(data,t,101)?
+    assert layer.put.len() == 2 && layer.drop.is_empty() && layer.number == 1
+    let first = advance(data,layer,t.paths[0].digest)?
+    assert !needs_commit(make_layer(first,t,102)?,first)
+    let changed = t.clone()
+    changed.paths[0].digest = t.paths[1].digest.clone()
+    let patch = make_layer(first,changed,103)?
+    assert patch.put.len() == 1 && patch.drop.is_empty()
+    let second = advance(first,patch,t.paths[1].digest)?
+    assert second.delta.changes.len() == 1 && second.delta.changes[0].status == "edited"
+    assert difference(second.tree,changed)?.unchanged == 2
+    assert first.tree.paths[0].digest == t.paths[0].digest
+}
+
+test "reject a missing parent, replayed revision and cross-project layer" {
+    let t = edited_pair()
+    let empty = empty_index(t.project,t.root)
+    let layer = make_layer(empty,t,1)?
+    let data = advance(empty,layer,t.paths[0].digest)?
+    let again: Option<ReadIndex> = try advance(data,layer,t.paths[1].digest)
+    assert again.is_none()
+    let mixed: Option<ReadIndex> = try advance(empty_index("another",t.root),layer,t.paths[0].digest)
+    assert mixed.is_none()
+    let change = sample_tree()
+    let patch = make_layer(data,change,2)?
+    assert patch.drop.len() == 2 && patch.put.is_empty()
+    let broken: Option<ReadIndex> = try advance(empty,patch,t.paths[0].digest)
+    assert broken.is_none()
+    let last = advance(data,patch,t.paths[1].digest)?
+    assert last.tree.paths.is_empty() && last.delta.changes.len() == 2
+}
+
+test "two views identify the same new file without including source text" {
+    let t = edited_pair()
+    let base = empty_index(t.project,t.root)
+    let index = advance(base,make_layer(base,t,321)?,t.paths[0].digest)?
+    let tested = Observed { index:move index,pending:1 }
+    let paths = workspace_record(tested,"files","MAIN")?
+    let hits = workspace_record(tested,"changes","main")?
+    assert paths.results.len() == 1 && paths.results[0].id == hits.results[0].id
+    assert workspace_record(tested,"coverage","")?.results[1].status == "interrupted"
+    assert workspace_record(tested,"gaps","")?.results.is_empty()
+}
+
+test "a file leads to its direct and inherited reviews without matching a similar path" {
+    let b = example_journal()
+    b.entries[1].cites[0].file = "lib/current.md"
+    let files: Map<str,Fingerprint> = Map.new()
+    files.insert("notes.md",Fingerprint { path:"notes.md",prior:"",current:b.entries[0].cites[0].sha256.clone(),lines:2 })
+    let review = recall(b,timeline(b)?,files,"review","")?
+    let t = edited_pair()
+    t.project = b.project.clone()
+    t.paths[0].path = "current.md"
+    t.paths[1].path = "other/current.md"
+    let empty = empty_index(t.project,t.root)
+    let state = Observed { index:advance(empty,make_layer(empty,t,321)?,t.paths[0].digest)? }
+    let result = workspace_record(state,"files","")?
+    join_reviews(mut result,review,"C:/Workspace","C:/Workspace/lib","files")?
+    assert result.results[0].changes.len() == 1
+    assert result.results[0].issues.len() == 2
+    assert result.results[0].issues[0].contains("new") && result.results[0].issues[1].contains("depends")
+    assert result.results[1].issues.is_empty()
+    let unrelated = workspace_record(state,"files","")?
+    join_reviews(mut unrelated,review,"C:/Workspace","C:/Workspace/other/lib","files")?
+    assert unrelated.results[0].issues.is_empty()
+    let view = Notebook { rows:[],mode:2,focus_file:"lib/current.md" }
+    find_notes(mut view,review)
+    assert view.rows.len() == 2
+    view.focus_file = "current.md"
+    find_notes(mut view,review)
+    assert view.rows.is_empty()
+}

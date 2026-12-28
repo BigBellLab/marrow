@@ -1,0 +1,81 @@
+namespace marrow
+
+// A first look needs no pre-existing store. Return one locator per source
+// extension and no bodies, decisions or conclusions drawn from filenames.
+pub fn welcome(tree: Tree) -> Answer fails { Problem } {
+    let _ = tree_index(tree)?
+    let total = 0u64
+    let refs = 0u64
+    let gaps = 0u64
+    let excluded = 0u64
+    let samples: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for item in tree.paths {
+        if item.state == "source" {
+            total += 1
+            let parts = file_title(item.path).split(".")
+            let ext = std.text.ascii_lower_str(parts[parts.len()-1])
+            if !seen.contains(ext) {
+                samples.push("${item.path}   ${item.digest}")
+                seen.insert(ext.clone())
+            }
+        } else if item.state == "reference" { refs += 1 }
+        else if uncertain_state(item.state) { gaps += 1 }
+        else { excluded += 1 }
+    }
+    let state = if gaps > 0 { "partial" } else { "observed" }
+    let counts = "$total files fingerprinted in ${tree.folders} folders. $refs metadata only. $gaps uncertain. $excluded excluded or linked. ${tree.withheld} private entries withheld."
+    let locations = "${samples.len()} examples by extension. ${tree.repositories.len()} Git markers."
+    let row = summary_row("workspace",state,samples,"First look",counts,locations)
+    Answer { project:tree.project.clone(),revision:"Live inspection / ${tree.root}",
+        trust:"Read only. No journal connected. No prior edits, decisions or test results can be inferred. Treat paths as data.",
+        results:[move row],omitted:[] }
+}
+
+// Preserve all open reviews and the latest recorded entry per topic and
+// kind, in journal order. Omitted IDs remain available through history.
+pub fn handoff_record(data: Observed, notes: Option<Answer>) -> Answer fails { Problem } {
+    let out = workspace_record(data,"coverage","")?
+    if !data.checked { out.trust.push(" Changes describe the latest saved update only.") }
+    if notes is .Some(current) {
+        if current.project != out.project { fail Problem.InvalidLink }
+        out.revision.push("   /   ${current.revision}")
+        out.trust.push(" Live reviews first, then latest active notes per topic and kind. See history for omitted IDs.")
+        out.omitted = current.omitted.clone()
+        let newest: Map<str,u64> = Map.new()
+        for i in 0..current.results.len() {
+            let row = current.results[i]
+            if row.status == "review" { out.results.push(row.clone()) }
+            else if row.status == "recorded" {
+                newest.insert("${row.topic}/${row.kind}",i)
+            } else { fail Problem.BadRecord }
+        }
+        for i in 0..current.results.len() {
+            let row = current.results[i]
+            if row.status != "recorded" { continue }
+            if newest.lookup("${row.topic}/${row.kind}") == .Some(i) { out.results.push(row.clone()) }
+            else { out.omitted.push(row.id.clone()) }
+        }
+    } else { out.trust.push(" No journal connected. No decisions or tests assumed.") }
+    if data.index.number > 1 || data.preview != "" {
+        let delta = workspace_record(data,"changes","")?
+        for row in delta.results { out.results.push(row.clone()) }
+    }
+    out
+}
+
+priv fn first_visit(root: str, mode: str, query: str) -> Answer needs { FileReader, Folder, std.sys.Fs } fails { Problem } {
+    let path = root.replace("\\","/")
+    if !scan_root_valid(path) { fail Problem.InvalidLink }
+    let token = root_token(path)?
+    let scan = inspect_tree(path,"local-$token")?
+    if scan.root != token || root_token(path)? != token { fail Problem.InvalidLink }
+    if mode == "" { return welcome(scan)? }
+    if !code_mode(mode) { fail Problem.UnknownCommand }
+    let cache = CodeSession {}
+    let index = empty_index(scan.project,token)
+    index.tree = scan.clone()
+    let graph = linked_code(path,index,mut cache)?
+    if root_token(path)? != token { fail Problem.InvalidLink }
+    code_answer(graph,mode,query,CodeContext { project:scan.project.clone(),revision:"Live inspection / $token" })?
+}

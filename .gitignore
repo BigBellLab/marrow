@@ -1,0 +1,30 @@
+# Build outputs and compiled binaries
+dist/
+build/
+out/
+*.exe
+*.dll
+*.so
+*.dylib
+*.pdb
+*.obj
+*.o
+*.lib
+*.a
+
+# Compiler caches and local Marrow stores (always kept outside source trees)
+.blood/
+blood-cache/
+.marrow/
+*.marrow-index/
+*.marrow-notes/
+*.marrow-facts/
+*.marrow-sessions/
+*.marrow-diet/
+*.marrow-profile
+
+# OS and editor noise
+.DS_Store
+Thumbs.db
+*.swp
+*.tmp

@@ -1,0 +1,104 @@
+namespace marrow
+
+test "a profile pins the trusted minimum history without allowing writes" {
+    let source = ProjectProfile { schema:1,source:"C:/Work/Kit",id:"Kit",store:"C:/Temp/Marrow/stores/k.marrow-index",
+        bytes:64000,notesRoot:"",journal:"",pin:"" }
+    let floor = edited_pair().paths[0].digest
+    let binding = RecordProfile { schema:2,workspace:move source,records:"C:/Temp/Marrow/stores/k.marrow-notes",bytes:60000,anchor:floor.clone() }
+    let request = read_binding(binding,["connect","f","pin","inbox"])?
+    assert request[5] == "inbox" && request[6] == "--anchor" && request[7] == floor
+    for mode in ["accept","reject","mcp-propose","propose","refresh","view"] {
+        let denied: Option<Vec<str>> = try read_binding(binding,["connect","f","pin",mode.clone(),"person"])
+        assert denied.is_none()
+    }
+    binding.anchor = ""
+    let missing: Option<Vec<str>> = try read_binding(binding,["connect","f","pin"])
+    assert missing.is_none()
+}
+
+priv fn record_case() -> RecordBook {
+    let t = edited_pair()
+    let j = Journal { schema:1,project:t.project.clone(),revision:"empty",entries:[],library:[] }
+    open_book(j,t.root,"",t.paths[0].digest)
+}
+
+priv fn example_request(name: str) -> Draft {
+    let t = edited_pair()
+    Draft { base:t.paths[0].digest.clone(),id:name.clone(),kind:"decision",topic:"sample",title:"Direction",
+        text:"Retain both views.",replaces:"",depends:[],cites:[Citation { file:"main.blood",line:1,sha256:t.paths[0].digest.clone() }] }
+}
+
+priv fn specimen(b: RecordBook, d: Draft) -> RecordEvent {
+    next_event(b,RecordAction { action:"propose",actor:"writer",target:"",reason:"",draft:.Some(d.clone()) },7777)
+}
+
+test "a proposed note stays out of history until a separate review" {
+    let b = record_case()
+    let d = example_request("first")
+    let p = specimen(b,d)
+    let h = edited_pair().paths[1].digest
+    apply_event(mut b,p,h)?
+    assert b.notes.entries.is_empty() && b.pending.len() == 1 && b.base == d.base
+    let unauthorized = next_event(b,RecordAction { action:"accept",actor:"writer",target:h.clone(),reason:"Read",draft:.None },7790)
+    let self_review = try apply_event(mut b,unauthorized,d.base)
+    assert self_review.is_err() && b.notes.entries.is_empty()
+    let ok = next_event(b,RecordAction { action:"accept",actor:"reviewer",target:h.clone(),reason:"Verified the file",draft:.None },7800)
+    apply_event(mut b,ok,"1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef")?
+    assert b.notes.entries.len() == 1 && b.notes.entries[0].author == "writer"
+    assert b.pending[0].status == "accepted" && b.pending[0].reviewer == "reviewer"
+    let twice = next_event(b,RecordAction { action:"reject",actor:"reviewer",target:h.clone(),reason:"Too late",draft:.None },8000)
+    let repeat = try apply_event(mut b,twice,h)
+    assert repeat.is_err() && b.notes.entries.len() == 1
+}
+
+test "stale proposals cannot override accepted work but remain dismissible" {
+    let b = record_case()
+    let d = example_request("one")
+    let p = specimen(b,d)
+    let h = edited_pair().paths[1].digest
+    apply_event(mut b,p,h)?
+    let q = specimen(b,example_request("two"))
+    apply_event(mut b,q,d.base)?
+    let accepted = next_event(b,RecordAction { action:"accept",actor:"reviewer",target:h.clone(),reason:"Observed",draft:.None },8000)
+    let changed = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
+    apply_event(mut b,accepted,changed)?
+    let late = next_event(b,RecordAction { action:"accept",actor:"reviewer",target:d.base.clone(),reason:"Stale",draft:.None },8010)
+    let stale = try apply_event(mut b,late,h)
+    assert stale.is_err() && b.base == changed
+    let discard = next_event(b,RecordAction { action:"reject",actor:"reviewer",target:d.base.clone(),reason:"Superseded",draft:.None },8020)
+    apply_event(mut b,discard,h)?
+    assert b.pending[1].status == "rejected" && b.base == changed
+    assert b.notes.entries.len() == 1 && b.notes.entries[0].id == "one"
+}
+
+test "untrusted references and crossed proposal chains are refused" {
+    let b = record_case()
+    let d = example_request("first")
+    let h = edited_pair().paths[1].digest
+    let other = specimen(b,d)
+    other.root = "another"
+    let bad = try apply_event(mut b,other,h)
+    assert bad.is_err()
+    for path in ["../outside.ts","dist/build.ts",".env.local","secret.json","lib/.git/config","wrong.txt:stream"] {
+        d.cites[0].file = path.clone()
+        let test_event = specimen(b,d)
+        let invalid = try apply_event(mut b,test_event,h)
+        assert invalid.is_err()
+    }
+    assert b.pending.is_empty() && b.notes.entries.is_empty()
+}
+
+test "read clients cannot submit and submitting clients cannot accept" {
+    let client = Client { phase:2,workspace:true,records:true }
+    let list = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"
+    let value = receive(mut client,list)
+    assert value.direct.contains("marrow_inbox_v1") && !value.direct.contains("marrow_propose_v1")
+    let draft = std.json.encode(example_request("memo"))
+    let packet = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"marrow_propose_v1\",\"arguments\":$draft}}"
+    assert receive(mut client,packet).direct.contains("Unknown tool")
+    client.submissions = true
+    assert receive(mut client,list).direct.contains("marrow_propose_v1")
+    assert receive(mut client,packet).mode == "propose"
+    assert receive(mut client,packet.replace("marrow_propose_v1","marrow_accept_v1")).direct.contains("Unknown tool")
+    assert receive(mut client,packet.replace("\"memo\"","\"memo\",\"actor\":\"owner\"")).direct.contains("Invalid proposal")
+}

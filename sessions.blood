@@ -1,0 +1,303 @@
+namespace marrow
+
+// Live multi-harness check-in, soft file leases, and zero-copy-paste handoffs.
+// Leases are advisory (soft) with automatic TTL expiry so crashed agents never lock a repo.
+
+@derive(std.Json)
+pub struct SessionEvent {
+    pub schema: u64 = 1
+    pub project: str
+    pub root: str
+    pub number: u64
+    pub parent: str
+    pub action: str
+    pub session_id: str
+    pub harness: str
+    pub goal: str = ""
+    pub handoff: str = ""
+    pub paths: Vec<str> = []
+    pub ttl_ms: u64 = 1800000
+    pub at: u64
+}
+
+@derive(std.Json)
+pub struct ActiveSession {
+    pub session_id: str
+    pub harness: str
+    pub status: str
+    pub goal: str
+    pub handoff: str = ""
+    pub paths: Vec<str> = []
+    pub last_seen: u64
+    pub expires_at: u64
+}
+
+@derive(std.Json)
+pub struct LeaseConflict {
+    pub path: str
+    pub session_a: str
+    pub harness_a: str
+    pub session_b: str
+    pub harness_b: str
+}
+
+@derive(std.Json)
+pub struct SessionBoard {
+    pub schema: u64 = 1
+    pub project: str
+    pub head: str
+    pub count: u64 = 0
+    pub interrupted: u64 = 0
+    pub active: Vec<ActiveSession> = []
+    pub recent_handoffs: Vec<ActiveSession> = []
+    pub conflicts: Vec<LeaseConflict> = []
+    pub trust: str = "Soft file leases are advisory and expire automatically. Check conflicts before editing overlapping files."
+}
+
+priv fn sessions_dir(s: Workspace) -> str fails { Problem } {
+    if !separate_scope(s) { fail Problem.InvalidLink }
+    companion_dir(s.store,".marrow-sessions")?
+}
+
+priv fn session_origin(s: Workspace, root: str) -> str needs { FileReader } fails { Problem } {
+    let key: Vec<str> = ["Marrow live sessions v1",s.project.clone(),root.clone()]
+    digest_bytes(std.json.encode(key))?
+}
+
+pub fn paths_overlap(a: str, b: str) -> bool {
+    let x = canonical_name(a)
+    let y = canonical_name(b)
+    if x.is_empty() || y.is_empty() { return false }
+    x == y || x.starts_with("$y/") || y.starts_with("$x/")
+}
+
+pub fn valid_session_event(e: SessionEvent, project: str, root: str, expected_num: u64, expected_parent: str) -> bool {
+    if e.schema != 1 || e.project != project || e.root != root || e.number != expected_num ||
+        e.parent != expected_parent || e.at == 0 || e.at > 9223372036854 { return false }
+    if !one_of(e.action,["checkin","heartbeat","lease","release","checkout"]) { return false }
+    if !simple_id(e.session_id) || !simple_id(e.harness) { return false }
+    if e.action == "checkin" && !label(e.goal) { return false }
+    for path in e.paths { if !allowed_reference(path) { return false } }
+    true
+}
+
+pub fn project_sessions(project: str, head: str, count: u64, interrupted: u64, events: Vec<SessionEvent>, now: u64) -> SessionBoard {
+    let index: Map<str,u64> = Map.new()
+    let all: Vec<ActiveSession> = []
+    for e in events {
+        let ttl = if e.ttl_ms == 0 { 1800000u64 } else { e.ttl_ms }
+        let exp = e.at + ttl
+        if index.lookup(e.session_id) is .Some(i) {
+            all[i].harness = e.harness.clone()
+            all[i].last_seen = e.at
+            if e.action == "checkout" {
+                all[i].status = "closed"
+                all[i].handoff = e.handoff.clone()
+                all[i].paths = []
+                all[i].expires_at = e.at
+            } else {
+                all[i].status = "active"
+                all[i].expires_at = exp
+                if e.goal != "" { all[i].goal = e.goal.clone() }
+                if e.action == "checkin" || e.action == "lease" {
+                    all[i].paths = e.paths.clone()
+                } else if e.action == "release" {
+                    let kept: Vec<str> = []
+                    for cur in all[i].paths {
+                        if !e.paths.contains(cur) { kept.push(cur.clone()) }
+                    }
+                    all[i].paths = move kept
+                }
+            }
+        } else {
+            let st = if e.action == "checkout" { "closed" } else { "active" }
+            let row = ActiveSession { session_id:e.session_id.clone(),harness:e.harness.clone(),
+                status:move st,goal:e.goal.clone(),handoff:e.handoff.clone(),
+                paths:if e.action == "checkout" { [] } else { e.paths.clone() },
+                last_seen:e.at,expires_at:if e.action == "checkout" { e.at } else { exp } }
+            index.insert(e.session_id.clone(),all.len())
+            all.push(move row)
+        }
+    }
+    let active: Vec<ActiveSession> = []
+    let handoffs: Vec<ActiveSession> = []
+    for s in all {
+        if s.status == "active" && now <= s.expires_at {
+            active.push(s.clone())
+        } else if s.status == "closed" && s.handoff != "" {
+            handoffs.push(s.clone())
+        }
+    }
+    let conflicts: Vec<LeaseConflict> = []
+    for i in 0..active.len() {
+        for j in (i+1)..active.len() {
+            let a = active[i]
+            let b = active[j]
+            for pa in a.paths {
+                for pb in b.paths {
+                    if paths_overlap(pa,pb) {
+                        let shared = if pa.len() >= pb.len() { pa.clone() } else { pb.clone() }
+                        conflicts.push(LeaseConflict { path:move shared,session_a:a.session_id.clone(),
+                            harness_a:a.harness.clone(),session_b:b.session_id.clone(),harness_b:b.harness.clone() })
+                    }
+                }
+            }
+        }
+    }
+    SessionBoard { project:project.clone(),head:head.clone(),count:count,interrupted:interrupted,
+        active:move active,recent_handoffs:move handoffs,conflicts:move conflicts }
+}
+
+priv fn read_session_board(s: Workspace, now: u64) -> SessionBoard
+    needs { Folder, FileReader, std.sys.Fs } fails { Problem, std.json.Bad } {
+    let root = root_token(s.source)?
+    let origin = session_origin(s,root)?
+    let dir = sessions_dir(s)?
+    if !(std.sys.Fs.exists(dir) ?? false) {
+        return SessionBoard { project:s.project.clone(),head:move origin }
+    }
+    let id: [u64;2] = [0,0]
+    let pin = Folder.pin(dir,mut id)
+    if pin == 0 { fail Problem.Incomplete }
+    defer unpin_directory(pin)
+    let list = parts_in(dir)?
+    let head = origin.clone()
+    let count = 0u64
+    let events: Vec<SessionEvent> = []
+    let cap = std.num.max(s.limit,524288u64)
+    let left = cap
+    for i in 0..list.ordered.len() {
+        let .Some(name) = list.ordered.lookup(i+1) else { fail Problem.InvalidLink }
+        let body = read_part(dir,name,left)?
+        if body.len() == 0 || body.len() > left { fail Problem.Incomplete }
+        left -= body.len()
+        let ev = std.json.decode<SessionEvent>(body)?
+        let h = name.split("-")[1].split(".")[0].clone()
+        if !valid_session_event(ev,s.project,root,count+1,head) { fail Problem.BadRecord }
+        count = ev.number
+        head = move h
+        events.push(move ev)
+    }
+    project_sessions(s.project,head,count,list.pending,events,now)
+}
+
+priv fn parse_lease_paths(raw: str) -> Vec<str> fails { Problem } {
+    let out: Vec<str> = []
+    if raw.trim().is_empty() { return out }
+    for part in raw.split(",") {
+        let p = part.trim().replace("\\","/")
+        while p.ends_with("/") && p.len() > 1 { p = "${p[0..p.len()-1]}" }
+        if p.is_empty() { continue }
+        if !allowed_reference(p) { fail Problem.InvalidLink }
+        if !out.contains(p) { out.push(move p) }
+    }
+    out
+}
+
+priv fn publish_session_event(s: Workspace, mut ev: SessionEvent) -> SessionBoard
+    needs { Folder, FileReader, std.sys.Fs, IndexDisk } fails { Problem, std.json.Bad } {
+    let dir = sessions_dir(s)?
+    if !(std.sys.Fs.exists(dir) ?? false) {
+        let mk: Option<()> = try std.sys.Fs.make_dir_all(dir)
+        if mk.is_none() { fail Problem.Incomplete }
+    }
+    let root = root_token(s.source)?
+    let id: [u64;2] = [0,0]
+    let pin = Folder.pin(dir,mut id)
+    if pin == 0 { fail Problem.Incomplete }
+    defer unpin_directory(pin)
+    let writer = IndexDisk.own(pin)
+    if writer == 0 { fail Problem.Duplicate }
+    defer IndexDisk.leave(writer)
+    let origin = session_origin(s,root)?
+    let list = parts_in(dir)?
+    let head = origin.clone()
+    let count = 0u64
+    let events: Vec<SessionEvent> = []
+    let cap = std.num.max(s.limit,524288u64)
+    let left = cap
+    for i in 0..list.ordered.len() {
+        let .Some(name) = list.ordered.lookup(i+1) else { fail Problem.InvalidLink }
+        let body = read_part(dir,name,left)?
+        if body.len() == 0 || body.len() > left { fail Problem.Incomplete }
+        left -= body.len()
+        let prev = std.json.decode<SessionEvent>(body)?
+        let h = name.split("-")[1].split(".")[0].clone()
+        if !valid_session_event(prev,s.project,root,count+1,head) { fail Problem.BadRecord }
+        count = prev.number
+        head = move h
+        events.push(move prev)
+    }
+    let now = IndexDisk.clock()
+    ev.schema = 1
+    ev.project = s.project.clone()
+    ev.root = root.clone()
+    ev.number = count + 1
+    ev.parent = head.clone()
+    ev.at = now
+    if ev.ttl_ms == 0 { ev.ttl_ms = 1800000 }
+    if !valid_session_event(ev,s.project,root,count+1,head) { fail Problem.BadRecord }
+    let body = std.json.encode(ev)
+    if body.len() > cap { fail Problem.Incomplete }
+    let hash = digest_bytes(body)?
+    if IndexDisk.publish(pin,writer,ev.number,body,hash,cap,6000000000,0) != 1 { fail Problem.Incomplete }
+    events.push(ev.clone())
+    project_sessions(s.project,hash,count+1,list.pending,events,now)
+}
+
+pub fn sessions_answer(board: SessionBoard) -> Answer {
+    let rows: Vec<Finding> = []
+    for c in board.conflicts {
+        rows.push(Finding { id:"conflict-${c.path}",topic:"Sessions",kind:"conflict",status:"review",
+            title:"Soft lease overlap on ${c.path}",
+            summary:"${c.session_a} (${c.harness_a}) and ${c.session_b} (${c.harness_b}) both hold soft leases overlapping ${c.path}. Coordinate before editing.",
+            byline:"Soft lease warning",replaces:"",depends:[],issues:["Overlapping active lease"],
+            locators:[c.path.clone(),"Session A   ${c.session_a} (${c.harness_a})","Session B   ${c.session_b} (${c.harness_b})"] })
+    }
+    for s in board.active {
+        let locs: Vec<str> = []
+        for p in s.paths { locs.push("Lease   $p") }
+        rows.push(Finding { id:"session-${s.session_id}",topic:"Sessions",kind:"session",status:"live",
+            title:"${s.session_id} (${s.harness}): ${s.goal}",
+            summary:"Active session holding ${s.paths.len()} soft file lease(s).",
+            byline:"${s.harness}   /   active",replaces:"",depends:[],issues:[],locators:move locs })
+    }
+    let pos = board.recent_handoffs.len()
+    let shown = 0u64
+    while pos > 0 && shown < 5 {
+        pos -= 1
+        let h = board.recent_handoffs[pos]
+        rows.push(Finding { id:"handoff-${h.session_id}",topic:"Sessions",kind:"handoff",status:"observed",
+            title:"Handoff from ${h.session_id} (${h.harness})",
+            summary:h.handoff.clone(),
+            byline:"${h.harness}   /   checked out",replaces:"",depends:[],issues:[],locators:["Goal   ${h.goal}"] })
+        shown += 1
+    }
+    let short = if board.head.len() >= 10 { "${board.head[0..10]}" } else { board.head.clone() }
+    Answer { project:board.project.clone(),revision:"Sessions ${board.active.len()} active   /   $short",
+        trust:board.trust.clone(),results:move rows,omitted:[] }
+}
+
+pub fn attach_session_summary(mut out: Answer, board: SessionBoard) {
+    for c in board.conflicts {
+        out.results.push(Finding { id:"conflict-${c.path}",topic:"Sessions",kind:"conflict",status:"review",
+            title:"Soft lease overlap on ${c.path}",
+            summary:"${c.session_a} (${c.harness_a}) and ${c.session_b} (${c.harness_b}) both hold soft leases on ${c.path}.",
+            byline:"Live multi-harness warning",replaces:"",depends:[],issues:["Active lease overlap"],locators:[c.path.clone()] })
+    }
+    for s in board.active {
+        let locs: Vec<str> = []
+        for p in s.paths { locs.push("Lease   $p") }
+        out.results.push(Finding { id:"session-${s.session_id}",topic:"Sessions",kind:"session",status:"live",
+            title:"Active agent: ${s.session_id} (${s.harness})",
+            summary:s.goal.clone(),byline:"Live check-in   /   ${s.paths.len()} lease(s)",
+            replaces:"",depends:[],issues:[],locators:move locs })
+    }
+    if !board.recent_handoffs.is_empty() {
+        let last = board.recent_handoffs[board.recent_handoffs.len()-1]
+        out.results.push(Finding { id:"handoff-${last.session_id}",topic:"Sessions",kind:"handoff",status:"observed",
+            title:"Latest agent handoff (${last.session_id} / ${last.harness})",
+            summary:last.handoff.clone(),byline:"Zero-copy-paste handoff",
+            replaces:"",depends:[],issues:[],locators:["Goal   ${last.goal}"] })
+    }
+}

@@ -1,0 +1,71 @@
+namespace marrow
+
+// A changed filename alone proves no dependency. Only exact scoped citations
+// that are already in the active review queue can add a link here.
+priv fn canonical_name(name: str) -> str {
+    std.text.ascii_lower_str(name.replace("\\","/"))
+}
+
+pub fn join_reviews(mut listing: Answer, review: Answer, notes: str, source: str, mode: str) fails { Problem } {
+    if listing.project != review.project { fail Problem.InvalidLink }
+    if mode == "coverage" {
+        if listing.results.is_empty() { fail Problem.Incomplete }
+        let n = review.results.len()
+        let tip = if n == 1 { "One note needs review." }
+            else if n == 0 { "No notes need review." }
+            else { "$n notes need review." }
+        listing.results[0].summary.push(" $tip")
+        for row in review.results { listing.results[0].issues.push(row.id.clone()) }
+        return
+    }
+    let rows: Map<str,u64> = Map.new()
+    for i in 0..listing.results.len() {
+        let name = canonical_name("$source/${listing.results[i].id}")
+        if rows.contains(name) { fail Problem.Duplicate }
+        rows.insert(name.clone(),i)
+    }
+    let linked: Set<u64> = Set.new()
+    let seen: Set<str> = Set.new()
+    for entry in review.results {
+        let marked: Set<u64> = Set.new()
+        for change in entry.changes {
+            if change.file == "" { continue }
+            let path = canonical_name("$notes/${change.file}")
+            let .Some(i) = rows.lookup(path) else { continue }
+            if !marked.contains(i) {
+                let reason = if entry.id == change.cause { "Cited by   ${entry.id}" }
+                    else { "Recheck   ${entry.id}   via ${change.cause}" }
+                listing.results[i].issues.push(move reason)
+                linked.insert(i)
+                marked.insert(i)
+            }
+            let key = "${change.cause}/$path#${change.line}"
+            if seen.contains(key) { continue }
+            seen.insert(key.clone())
+            listing.results[i].changes.push(change.clone())
+        }
+    }
+    for i in linked.items_view() {
+        let row = listing.results[i]
+        let found = row.issues.len()
+        let label = if found == 1 { "One note cites a version that needs review." }
+            else { "$found notes rely on evidence that needs review." }
+        listing.results[i].summary.push(" $label")
+    }
+}
+
+priv fn with_reviews(project: LocalProject, observed: Observed, mode: str, q: str) -> Answer
+    needs { FileReader, Folder, std.sys.Fs } fails { Problem, std.Malformed, std.json.Bad } {
+    let result = workspace_record(observed,mode,q)?
+    if !has_notes(project) { return result }
+    let .Some(scope) = project.workspace else { fail Problem.InvalidLink }
+    let journal = read_grant(project)?
+    if journal.entries.is_empty() { return result }
+    let graph = timeline(journal)?
+    let files: Map<str,Fingerprint> = Map.new()
+    let _ = scan_evidence(project.root,graph,mut files,true,Set.new())
+    let review = recall(journal,graph,files,"review","")?
+    join_reviews(mut result,review,project.root,scope.source,mode)?
+    result.trust.push(" Review links use live citations from the approved journal.")
+    result
+}

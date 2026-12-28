@@ -1,0 +1,38 @@
+namespace marrow_consumer
+
+// Independent BLOOD package consuming Marrow as a shared library.
+// Proves the library compiles and serves ownership, code-graph, and architecture map
+// queries directly from another BLOOD package.
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, marrow.FileReader, marrow.Folder } {
+        let args = std.os.args()
+        if args.len() != 2 {
+            std.sys.Stdio.write_err_bytes("marrow_consumer <approved-folder> <project-id>\n")?
+            return 2u8
+        }
+        let tree_opt: Option<marrow.Tree> = try marrow.inspect_tree(args[0],args[1])
+        let .Some(tree) = tree_opt else {
+            std.sys.Stdio.write_err_bytes("Consumer could not inspect folder.\n")?
+            return 1u8
+        }
+        let welcome_opt: Option<marrow.Answer> = try marrow.welcome(tree)
+        let .Some(ans) = welcome_opt else { return 1u8 }
+        std.sys.Stdio.write_out("${std.json.encode(ans)}\n")?
+        0u8
+    }
+}
+
+test "separate consumer package reuses marrow core types and pure intelligence functions" {
+    let d1 = "123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0"
+    let u = marrow.parse_unit("src/router.ts",d1,"export function dispatchJob(x:string){return x}")?
+    let g = marrow.link_units([u])?
+    let tree = marrow.Tree { schema:1,project:"ExternalApp",root:"7-7",repositories:[],paths:[
+        marrow.Node { path:"src/router.ts",state:"source",identity:"7-7",digest:d1.clone(),size:120,lines:1 }
+    ] }
+    let owners = marrow.build_owner_report("ExternalApp",tree,g,"")
+    assert owners.total_capabilities == 1 && owners.owners[0].canonical_path == "src/router.ts"
+    let chk = marrow.check_proposed_owner("ExternalApp",tree,g,"src/new_router.ts")?
+    assert chk.verdict == "duplicate-warning"
+    let map = marrow.build_arch_map("ExternalApp",tree,g)
+    assert map.nodes.len() == 1 && map.nodes[0].capability == "router"
+}

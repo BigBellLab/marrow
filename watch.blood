@@ -1,0 +1,113 @@
+namespace marrow
+
+// A Windows signal means "something changed here". The approved journal alone
+// decides which files to read, including after permission and branch changes.
+pub fn parent_scope(path: str) -> str {
+    let n = path.len()
+    while n > 0 && path.byte(n-1) != '/' { n -= 1 }
+    path[0..n]
+}
+
+priv struct Subscription {
+    folder: str
+    token: u64
+}
+
+priv struct Monitor {
+    sources: Vec<Subscription> = []
+    files: Map<str,Fingerprint>
+    dirty: Set<str>
+    ticks: u64 = 0
+    partial: bool = false
+    active: bool = false
+    paused: bool = false
+    sweep: bool = true
+}
+
+priv fn disconnect(mut monitor: Monitor) needs { Window } {
+    for s in monitor.sources {
+        if s.token != 0 { Window.unsubscribe(s.token) }
+    }
+    monitor.sources.clear()
+    monitor.active = false
+    monitor.partial = false
+    monitor.ticks = 0
+    monitor.sweep = true
+    let _ = Window.tick(0)
+}
+
+priv fn connect(mut monitor: Monitor, project: LocalProject, journal: Journal, graph: Timeline) needs { Window } {
+    disconnect(mut monitor)
+    if monitor.paused { return }
+    monitor.active = Window.tick(450) == 1
+    if !monitor.active { return }
+    let seen: Set<str> = Set.new()
+    let paths: Vec<str> = []
+    if project.journal != "" { paths.push(project.journal.clone()) }
+    for name in graph.files.items_view() { paths.push(name.clone()) }
+    for ref in journal.library { if allowed_reference(ref.file) { paths.push(ref.file.clone()) } }
+    for name in paths {
+        let folder = parent_scope(name)
+        if seen.contains(folder) { continue }
+        seen.insert(folder.clone())
+        let token = Window.subscribe("${project.root}/$name")
+        if token == 0 { monitor.partial = true }
+        monitor.sources.push(Subscription { folder:folder.clone(), token:token })
+    }
+}
+
+priv fn has_updates(mut monitor: Monitor) -> bool needs { Window } {
+    if monitor.paused || !monitor.active { return false }
+    monitor.ticks += 1
+    // Periodic reconciliation is also a chance to reattach moved parents.
+    if monitor.ticks >= 120 || (monitor.partial && monitor.ticks >= 8) {
+        monitor.sweep = true
+        return true
+    }
+    for s in monitor.sources {
+        if s.token == 0 { continue }
+        let state = Window.changed(s.token)
+        if state != 0 { monitor.dirty.insert(s.folder.clone()) }
+        if state < 0 { monitor.sweep = true }
+    }
+    monitor.sweep || monitor.dirty.len() > 0
+}
+
+pub fn refresh_needed(path: str, all: bool, dirty: Set<str>) -> bool {
+    all || dirty.contains(parent_scope(path))
+}
+
+priv fn scan_evidence(root: str, graph: Timeline, mut files: Map<str,Fingerprint>, all: bool, dirty: Set<str>) -> u64 needs { FileReader } {
+    let scratch = std.bytes.Bytes.new()
+    let examined = 0u64
+    for file in graph.files.items_view() {
+        if !refresh_needed(file,all,dirty) { continue }
+        examined += 1
+        let actual: Option<Fingerprint> = try file_status(root,file,mut scratch,33554432)
+        if actual is .Some(item) { files.insert(file.clone(),item.clone()) }
+        else { let _ = files.remove(file) }
+    }
+    examined
+}
+
+priv fn observed_answer(project: LocalProject, mode: str, mut monitor: Monitor) -> Answer needs { FileReader, Window, Folder, std.sys.Fs } fails { Problem, std.Malformed, std.json.Bad } {
+    let journal = read_grant(project)?
+    let graph = timeline(journal)?
+    if monitor.sweep { connect(mut monitor,project,journal,graph) }
+    let _ = scan_evidence(project.root,graph,mut monitor.files,monitor.sweep,monitor.dirty)
+    if monitor.files.len() != graph.files.len() { monitor.partial = true }
+    monitor.sweep = false
+    monitor.dirty = Set.new()
+    if mode == "rules" { return rules_answer(distill_rules(journal.project,.Some(journal.clone()),.None)) }
+    recall(journal,graph,monitor.files,mode,"")?
+}
+
+test "directory invalidation respects the approved boundary and the recovery sweep" {
+    let dirty: Set<str> = Set.new()
+    dirty.insert(parent_scope("src/lead/évidence.md"))
+    assert refresh_needed("src/lead/file.blood",false,dirty)
+    assert !refresh_needed("src/leader/file.blood",false,dirty)
+    assert !refresh_needed("src/lead/sub/file.blood",false,dirty)
+    assert refresh_needed("other.ts",true,dirty)
+    assert parent_scope("file.md") == ""
+}

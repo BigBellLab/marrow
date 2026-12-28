@@ -1,0 +1,185 @@
+namespace marrow
+
+// Core types, FFI service contracts, and cross-platform path boundaries for Marrow.
+// All platform C bindings use the `mrw_*` symbol prefix.
+
+@derive(Copy, Show)
+pub enum Problem {
+    BadHeader, BadRecord, Duplicate, InvalidLink, Incomplete, UnknownCommand, NoMatch
+}
+
+@derive(std.Json)
+pub struct Fingerprint {
+    pub path: str
+    pub prior: str
+    pub current: str
+    pub lines: u64
+}
+
+pub extern service FileReader {
+    fn sum(bytes: [u8], mut out: [u8]) -> i32 = "mrw_sum"
+    fn read(path: [u8], mut data: [u8], mut hash: [u8], mut info: [u64]) -> i32 = "mrw_verified_read"
+    fn cwd(mut out: [u8]) -> u64 = "mrw_cwd"
+}
+
+pub extern service Folder {
+    fn pin(path: [u8], mut identity: [u64]) -> u64 = "mrw_pin_directory"
+    fn release(token: u64) -> i32 = "mrw_release_directory"
+}
+
+pub extern service IndexDisk {
+    fn clock() -> u64 = "mrw_clock_ms"
+    fn own(directory: u64) -> u64 = "mrw_own"
+    fn leave(token: u64) = "mrw_yield_owner"
+    fn publish(directory: u64, owner: u64, number: u64, bytes: [u8], pin: [u8],
+        limit: u64, reserve: u64, prepare_only: i32) -> i32 = "mrw_append"
+}
+
+pub extern service Window {
+    fn open(title: [u8], bg: u64, fg: u64) -> i32 = "mrw_open"
+    fn next(mut event: [u64]) -> i32 = "mrw_next"
+    fn tick(milliseconds: u64) -> i32 = "mrw_tick"
+    fn subscribe(path: [u8]) -> u64 = "mrw_subscribe"
+    fn changed(token: u64) -> i32 = "mrw_changed"
+    fn unsubscribe(token: u64) = "mrw_unsubscribe"
+    fn query(mut result: [u8]) -> u64 = "mrw_query"
+    fn clear_search() = "mrw_clear_search"
+    fn rect(x: u64, y: u64, w: u64, h: u64, rgb: u64, radius: u64) = "mrw_rect"
+    fn stroke_rect(x: u64, y: u64, w: u64, h: u64, rgb: u64, radius: u64, width: u64) = "mrw_stroke_rect"
+    fn line(x1: i64, y1: i64, x2: i64, y2: i64, rgb: u64, width: u64) = "mrw_line"
+    fn clip(x: u64, y: u64, w: u64, h: u64) = "mrw_clip"
+    fn unclip() = "mrw_unclip"
+    fn text(x: u64, y: u64, w: u64, h: u64, rgb: u64, size: u64, style: u64, text: [u8]) = "mrw_text"
+    fn field(x: u64, y: u64, w: u64, h: u64) = "mrw_field"
+    fn present() = "mrw_present"
+    fn copy(text: [u8]) -> i32 = "mrw_copy"
+}
+
+priv fn identifier(s: str, size: u64) -> bool {
+    if s.len() != size { return false }
+    for c in std.bytes.of_str(s) {
+        if !(c >= 48 && c <= 57) && !(c >= 97 && c <= 102) { return false }
+    }
+    true
+}
+
+pub fn scoped(path: str) -> bool {
+    if path.is_empty() || path.contains("\\") || path.contains(":") { return false }
+    for n in path.split("/") {
+        if n == "" || n == "." || n == ".." || n.ends_with(".") || n.ends_with(" ") { return false }
+    }
+    true
+}
+
+priv fn private_path(path: str, area: str) -> bool {
+    if area == "git-storage" { return true }
+    for s in std.text.ascii_lower_str(path).split("/") {
+        if s == ".git" || s == ".ssh" || s == ".codex" || s == ".gemini" || s == ".claude" ||
+            s == "moduleanalysiscache" || s == "auth.json" || s == "credentials.json" ||
+            s.starts_with(".env") || s.ends_with(".pem") || s.ends_with(".key") ||
+            s == "transcript.jsonl" || s == "transcript_full.jsonl" { return true }
+    }
+    false
+}
+
+priv fn valid_location(path: str) -> bool {
+    scoped(path) && !private_path(path,"") && !path.contains("\t") && !path.contains("\n") && !path.contains("\r")
+}
+
+pub fn normalize_slashes(path: str) -> str {
+    let out = path.replace("\\","/")
+    while out.len() > 1 && out.ends_with("/") {
+        if out.len() == 3 && out.byte(1) == ':' { break }
+        out = "${out[0..out.len()-1]}"
+    }
+    out
+}
+
+pub fn is_windows_abs(path: str) -> bool {
+    if path.len() < 4 || path.byte(1) != ':' || path.byte(2) != '/' { return false }
+    let drive = path.byte(0)
+    (drive >= 'A' && drive <= 'Z') || (drive >= 'a' && drive <= 'z')
+}
+
+pub fn is_posix_abs(path: str) -> bool {
+    path.len() >= 2 && path.byte(0) == '/' && !path.starts_with("//")
+}
+
+pub fn absolute_tail(path: str) -> Option<str> {
+    let clean = normalize_slashes(path)
+    if is_windows_abs(clean) {
+        let tail = "${clean[3..clean.len()]}"
+        if scoped(tail) { return .Some(move tail) }
+        return .None
+    }
+    if is_posix_abs(clean) {
+        let tail = "${clean[1..clean.len()]}"
+        if scoped(tail) { return .Some(move tail) }
+        return .None
+    }
+    .None
+}
+
+// Cross-platform private store validation: accepts any local Windows drive or POSIX root
+// inside a dedicated Marrow directory (`/.marrow/`, `/marrow/`, or `/marrow-.../`), ending
+// with the expected store suffix and never containing `~` or traversal segments.
+pub fn marrow_store_path(path: str, suffix: str) -> bool {
+    let clean = normalize_slashes(path)
+    if clean.contains("~") { return false }
+    if absolute_tail(clean).is_none() { return false }
+    let low = std.text.lower(clean)
+    if !low.ends_with(suffix) { return false }
+    low.contains("/.marrow/") || low.contains("/marrow/") || low.contains("/marrow-")
+}
+
+// Cross-platform source root validation (Windows A:-Z: or POSIX /...),
+// blocking OS system directories, bare user home folders, secrets, and build output caches.
+pub fn scan_root_valid(path: str) -> bool {
+    let clean = normalize_slashes(path)
+    if is_windows_abs(clean) {
+        let tail = "${clean[3..clean.len()]}"
+        if !discoverable(tail) { return false }
+        let parts = std.text.ascii_lower_str(tail).split("/")
+        if one_of(parts[0],["windows","programdata","program files","program files (x86)","system volume information","$$recycle.bin"]) { return false }
+        if parts[0] == "users" && parts.len() < 3 { return false }
+        for part in parts { if generated(part) { return false } }
+        return true
+    }
+    if is_posix_abs(clean) {
+        let tail = "${clean[1..clean.len()]}"
+        if !discoverable(tail) { return false }
+        let parts = std.text.ascii_lower_str(tail).split("/")
+        if one_of(parts[0],["etc","proc","sys","dev","boot","bin","sbin","usr","system","library"]) { return false }
+        if parts[0] == "var" && (parts.len() < 3 || parts[1] != "folders") { return false }
+        if parts[0] == "private" {
+            let mac_tmp = parts.len() >= 3 && parts[1] == "tmp"
+            let mac_var = parts.len() >= 4 && parts[1] == "var" && parts[2] == "folders"
+            if !mac_tmp && !mac_var { return false }
+        }
+        if (parts[0] == "home" || parts[0] == "users") && parts.len() < 3 { return false }
+        for part in parts { if generated(part) { return false } }
+        return true
+    }
+    false
+}
+
+test "cross-platform roots and private stores validate cleanly on Windows and POSIX" {
+    assert scan_root_valid("C:/Users/dev/projects/app")
+    assert scan_root_valid("D:/repos/marrow")
+    assert scan_root_valid("/Users/dev/projects/app")
+    assert scan_root_valid("/home/dev/work/service")
+    assert scan_root_valid("/tmp/marrow-demo/repo")
+    assert scan_root_valid("/private/var/folders/ab/cd/T/repo")
+    assert !scan_root_valid("C:/Windows/System32")
+    assert !scan_root_valid("C:/Users/dev")
+    assert !scan_root_valid("/etc/ssh")
+    assert !scan_root_valid("/home/dev")
+    assert !scan_root_valid("/var/log")
+    assert !scan_root_valid("relative/path")
+    assert marrow_store_path("C:/Users/dev/AppData/Local/Marrow/stores/app.marrow-index",".marrow-index")
+    assert marrow_store_path("D:/Marrow/stores/app.marrow-notes",".marrow-notes")
+    assert marrow_store_path("/home/dev/.marrow/stores/app.marrow-index",".marrow-index")
+    assert marrow_store_path("/tmp/marrow-ci/app.marrow-profile",".marrow-profile")
+    assert !marrow_store_path("C:/Users/dev/projects/app/store.marrow-index",".marrow-index")
+    assert !marrow_store_path("/home/dev/.marrow/app.wrong",".marrow-index")
+}

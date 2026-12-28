@@ -1,0 +1,576 @@
+namespace marrow
+
+priv struct Notebook {
+    mode: u64 = 0
+    filter: str = ""
+    rows: Vec<u64>
+    selected: u64 = 0
+    offset: u64 = 0
+    reference: u64 = 0
+    notice: str = ""
+    watch: str = ""
+    pending: u64 = 0
+    inbox_count: u64 = 0
+    unavailable: bool = false
+    inventory: bool = false
+    can_switch: bool = false
+    can_inbox: bool = false
+    can_review: bool = false
+    inbox_view: bool = false
+    map_view: bool = false
+    pan_x: i64 = 0
+    pan_y: i64 = 0
+    zoom: i64 = 100
+    focus_file: str = ""
+    exploring: bool = false
+    pivot: str = ""
+}
+
+priv fn tab_mode(tab: u64) -> str {
+    if tab == 1 { return "history" }
+    if tab == 2 { return "review" }
+    if tab == 3 { return "rules" }
+    "resume"
+}
+
+priv fn find_notes(mut v: Notebook, book: Answer) {
+    v.rows.clear()
+    v.offset = 0
+    v.selected = 0
+    let exact = for row in book.results {
+        if (v.exploring && std.text.lower(row.title) == v.filter) || std.text.lower(row.topic) == v.filter || std.text.lower(row.id) == v.filter { break true }
+    } else { false }
+    for i in 0..book.results.len() {
+        let row = book.results[i]
+        if v.focus_file != "" {
+            let related = for change in row.changes {
+                if canonical_name(change.file) == canonical_name(v.focus_file) { break true }
+            } else { false }
+            if !related { continue }
+        }
+        if exact && std.text.lower(row.topic) != v.filter && std.text.lower(row.id) != v.filter && (!v.exploring || std.text.lower(row.title) != v.filter) { continue }
+        if v.exploring {
+            if v.filter.is_empty() || std.text.lower(row.id).contains(v.filter) { v.rows.push(i) }
+            continue
+        }
+        let s = "${row.topic} ${row.kind} ${row.title} ${row.id} ${row.summary} ${row.byline}"
+        let found = v.filter == "" || std.text.lower(s).contains(v.filter)
+        if !found {
+            for link in row.locators {
+                if std.text.lower(link).contains(v.filter) { found = true; break }
+            }
+            if v.mode == 2 {
+                for change in row.changes {
+                    if std.text.lower(change.file).contains(v.filter) { found = true; break }
+                }
+            }
+        }
+        if found { v.rows.push(i) }
+    }
+}
+
+priv fn ink(f: Finding) -> u64 {
+    if one_of(f.kind,["function","native","test","value","type","candidate"]) {
+        if f.kind == "native" { return 0xF6C58D }
+        if f.kind == "test" { return 0x84D7B7 }
+        return 0xB9C8FD
+    }
+    if f.kind == "file" {
+        if one_of(f.status,["source","added","indexed","available"]) { return 0x84D7B7 }
+        if one_of(f.status,["edited","moved","replaced"]) { return 0xBDA4FF }
+        if one_of(f.status,["unavailable","left-scope","partial","interrupted"]) { return 0xFF9888 }
+        return 0xF8CA89
+    }
+    if f.status == "superseded" { return 0xC2BDCB }
+    if f.kind == "failure" || f.status == "review" { return 0xFF9888 }
+    if f.kind == "result" { return 0x84D7B7 }
+    if f.kind == "next" || f.kind == "plan" { return 0xC4B0FF }
+    0xF8CA89
+}
+
+priv fn note_label(f: Finding) -> str {
+    if one_of(f.kind,["function","native","test","value","type","candidate"]) { return std.text.upper(f.kind) }
+    if f.status == "baseline" { return std.text.upper(f.kind) }
+    if f.status != "recorded" { return std.text.upper(f.status) }
+    if f.kind == "next" { return "NEXT STEP" }
+    if f.kind == "failure" { return "FAILED CHECK" }
+    std.text.upper(f.kind)
+}
+
+priv fn note_edge(f: Finding) -> u64 {
+    if !f.issues.is_empty() || f.replaces != "" || !f.depends.is_empty() { return 424 }
+    388
+}
+
+priv fn ref_count(f: Finding, h: u64) -> u64 {
+    std.num.max(1u64,(h-note_edge(f)-144)/29)
+}
+
+priv fn short_link(loc: str) -> str {
+    let parts = loc.split("   ")
+    if parts.len() == 2 && identifier(parts[1],64) { return "${parts[0]}   ${parts[1][0..12]}…" }
+    if loc.len() <= 51 { return loc.clone() }
+    let pieces = loc.split("/")
+    let n = pieces.len()
+    if n < 3 { return loc.clone() }
+    let prefix = pieces[0].split("   ")
+    let lead = if prefix.len() > 1 { "${prefix[0]}   " } else { "" }
+    "${lead}…/${pieces[n-2]}/${pieces[n-1]}"
+}
+
+priv fn note_detail(f: Finding, x: u64, width: u64, h: u64, first: u64, v: Notebook) needs { Window } {
+    let a = x+30
+    let span = width-60
+    let color = ink(f)
+    let kind = if f.status == "review" { "REVIEW    /    ${std.text.upper(f.kind)}" } else { note_label(f) }
+    Window.text(a,145,span,24,color,13,1,"$kind    /    ${f.topic}")
+    Window.text(a,174,span,64,0xFFF0D8,25,3,f.title)
+    let bits = f.byline.split("   /   ")
+    let by = if bits.len() == 3 && identifier(bits[2],40) { "${bits[0]}   /   ${bits[1]}   /   ${bits[2][0..10]}" } else { f.byline.clone() }
+    Window.text(a,235,span,23,0xBBB8C5,13,0,by)
+    Window.text(a,266,span,118,0xE8E5E2,16,2,f.summary)
+    let y = 388u64
+    if !f.issues.is_empty() || f.replaces != "" || !f.depends.is_empty() {
+        let chain = std.text.join(f.depends,", ")
+        let extra = if !f.issues.is_empty() { f.issues[0].clone() }
+            else if f.replaces != "" { "Replaces   ${f.replaces}" }
+            else { "Based on   $chain" }
+        if f.kind == "file" && !f.issues.is_empty() {
+            let n = f.issues.len()
+            let direct = if n == 1 { "Review 1 note" } else { "Review $n notes" }
+            Window.rect(a,y-4,span,32,0x423037,10)
+            Window.text(a+10,y-4,span-20,32,0xFFBEA7,14,1,"$direct     →")
+            Window.text(a+10,y-4,span-20,32,0xFFD6C4,13,4,"Ctrl 6")
+        } else if f.status == "review" && !f.changes.is_empty() {
+            let d = f.changes[0]
+            let more = if f.changes.len() > 1 { "    +${f.changes.len()-1} more" } else { "" }
+            Window.rect(a,y-4,span,32,0x3C2B31,10)
+            Window.text(a+10,y-4,span-20,32,0xFFBEA7,14,1,"${std.text.upper(d.reason)}    ${version_pair(d)}$more")
+        } else { Window.text(a,y,span,24,color,14,1,extra) }
+        y += 36
+    }
+    Window.rect(a,y,span,1,0x42404B,0)
+    let count = f.locators.len()
+    let fit = ref_count(f,h)
+    let last = std.num.min(first+fit,count)
+    let code = one_of(f.kind,["function","native","test","value","type","candidate"])
+    let label = if code { "Connections" } else if f.kind == "file" { "Details" } else if f.status == "baseline" { "References" } else { "Sources" }
+    if count > fit {
+        Window.text(a,y+14,span-162,25,0xF7EAD7,15,1,"$label   ${first+1}–$last of $count")
+        Window.text(a+span-160,y+14,72,25,if first == 0 { 0x94909D } else { 0xFFE4BE },14,1,"‹   PgUp")
+        Window.text(a+span-80,y+14,80,25,if last == count { 0x94909D } else { 0xFFE4BE },14,1,"PgDn   ›")
+    } else {
+        Window.text(a,y+14,span,25,0xF7EAD7,16,1,"$label   $count")
+        if f.kind != "file" && !code { Window.text(a+116,y+14,span-116,25,0xB5B1C0,13,4,"Evidence   /   ${f.id}") }
+    }
+    y += 50
+    for i in first..last {
+        let loc = f.locators[i]
+        Window.text(a,y,20,26,0xBCB5C6,12,1,"↳")
+        let text = if span < 595 || f.kind == "file" || code { short_link(loc) } else { loc.clone() }
+        Window.text(a+24,y,span-24,26,0xD7D5DD,14,0,text)
+        y += 29
+    }
+    if v.can_review && v.inbox_view && v.mode == 0 && f.status == "pending" {
+        Window.rect(a,h-132,158,32,0x274238,10)
+        Window.text(a+12,h-132,134,32,0x9CE8C8,14,1,"Accept    Ctrl A")
+        Window.rect(a+170,h-132,158,32,0x4A2B31,10)
+        Window.text(a+182,h-132,134,32,0xFFBEA7,14,1,"Reject    Ctrl X")
+    } else if v.can_review && !v.inventory && !v.inbox_view && v.mode == 0 && f.status == "recorded" {
+        Window.rect(a,h-132,196,32,0x3D3129,10)
+        Window.text(a+12,h-132,172,32,0xFFD79F,14,1,"Undo / Reverse   Ctrl Z")
+    }
+    let help = if code { "Static matches only. Check behavior separately." }
+        else if f.status == "pending" { "Drafts are untrusted until reviewed against live citations." }
+        else if f.kind == "file" { "Enter copies the evidence and full revision IDs." }
+        else if f.status == "recorded" { "Source files match. Behavior needs a separate check." }
+        else if f.status == "baseline" { "Dated references only. Check behavior in the current build." }
+        else if f.status == "superseded" { "Historical only. Do not act on this entry." }
+        else { "Copy evidence for the full revision IDs and all affected sources." }
+    Window.text(a,h-94,span,24,0xBEB9CB,13,0,help)
+}
+
+priv fn paint_notes(book: Answer, v: Notebook, arch: ArchMap, dash: DashboardStats, w: u64, h: u64, left: u64, page: u64) needs { Window } {
+    Window.rect(0,0,w,h,0x17181E,0)
+    Window.text(30,15,198,28,0xFFAB8E,14,1,"◆   MARROW")
+    let heading = if v.map_view {
+        if v.mode == 1 { "Private dashboard" } else if v.mode == 2 { "Timeline & compare" } else { "Architecture map" }
+    } else if v.inbox_view { "Review & live ops" } else if v.exploring { "Source explorer" } else if v.inventory { "Project files" } else { "Where we left off" }
+    Window.text(30,44,left-10,42,0xFFF0D8,30,1,heading)
+    let reserve = 0u64
+    if v.can_switch {
+        Window.rect(left+4,25,88,38,if !v.inbox_view && !v.exploring && !v.map_view { 0x3A3844 } else { 0x30313B },14)
+        Window.text(left+10,25,76,38,0xFFD79F,12,1,if v.inventory && !v.inbox_view && !v.map_view { "Notes ^5" } else { "Files ^5" })
+        reserve += 94
+    }
+    if v.inventory || v.can_switch {
+        Window.rect(left+reserve+4,25,78,38,if v.exploring && !v.inbox_view && !v.map_view { 0x383D4F } else { 0x30313B },14)
+        Window.text(left+reserve+10,25,66,38,0xC5D5FF,12,1,if v.exploring { "Files ^7" } else { "Code ^7" })
+        reserve += 84
+    }
+    if v.can_inbox {
+        let ib_bg = if v.inbox_view { 0x453238 } else if v.inbox_count > 0 { 0x3E2C30 } else { 0x30313B }
+        let ib_label = if v.inbox_count > 0 { "Inbox ${v.inbox_count} ^8" } else { "Inbox ^8" }
+        Window.rect(left+reserve+4,25,96,38,ib_bg,14)
+        Window.text(left+reserve+10,25,84,38,if v.inbox_count > 0 { 0xFFBEA7 } else { 0xE2D5F7 },12,1,ib_label)
+        reserve += 102
+        Window.rect(left+reserve+4,25,78,38,if v.map_view { 0x29403A } else { 0x30313B },14)
+        Window.text(left+reserve+10,25,66,38,0x84D7B7,12,1,"Map ^9")
+        reserve += 84
+    }
+    Window.text(left+reserve,18,w-left-32-reserve,25,0xFFF0D8,16,5,"${book.project}    /    Private")
+    let stamp = if v.exploring && v.mode != 0 { v.pivot.clone() }
+        else if v.focus_file == "" && book.revision.starts_with("Accepted record ") && book.revision.len() == 80 &&
+            identifier(book.revision[16..80],64) { "Reviewed   /   ${book.revision[16..26]}" }
+        else if v.focus_file == "" { book.revision.clone() } else { "Review   /   ${v.focus_file}" }
+    Window.text(left+reserve,46,w-left-32-reserve,23,0xC2BECA,14,4,stamp)
+    Window.rect(30,111,left-54,45,0x292A33,16)
+    Window.text(45,111,62,45,0xD7D4DD,14,1,"Search")
+    Window.field(103,122,left-231,23)
+    Window.text(left-94,111,54,45,0xB8B6C3,12,4,"Ctrl F")
+    let step = (left-54)/4
+    let review = if v.pending > 0 { "Review  ${v.pending}" } else { "Review" }
+    let pend = if v.inbox_count > 0 { "Inbox  ${v.inbox_count}" } else { "Inbox" }
+    let filters = if v.map_view { ["Map","Dash","Timeline","A11y"] }
+        else if v.inbox_view { [pend,"Audit","Facts","Sessions"] }
+        else if v.exploring { ["Symbols","Calls","Callers","Tests"] }
+        else if v.inventory { ["Overview","Changes","Files","Gaps"] } else { ["Current","History",review,"Rules"] }
+    for i in 0..4 {
+        let at = 30 + step*i
+        let active = i == v.mode
+        Window.text(at+6,164,step-8,38,if active { 0xFFE8C2 } else { 0xBAB5C4 },15,1,filters[i])
+        Window.rect(at,202,step,if active { 3 } else { 1 },if active { 0xFF9571 } else { 0x41404A },1)
+    }
+    let x = left+1
+    let width = w-left-31
+    Window.rect(x,111,width,h-160,0x22232C,26)
+    if v.unavailable {
+        Window.text(x+32,178,width-64,50,0xFFBEA7,22,3,"This view is unavailable")
+        Window.text(x+32,250,width-64,122,0xE8E5E2,16,2,"Check access to the approved project and its references. Marrow will only reopen the approved revision. Use Ctrl R to retry.")
+    } else if v.rows.is_empty() {
+        let empty = if v.focus_file != "" { "No open reviews for this file" }
+            else if v.filter != "" { "No results for this search" }
+            else if v.exploring { "No matching source links" }
+            else if v.inventory { if v.mode == 3 { "No file gaps in this scope" } else { "No matching files" } }
+            else if v.mode == 3 { "No auto-distilled rules yet" } else { "No citations need review" }
+        Window.text(x+32,180,width-64,45,0xFFF0D8,22,1,empty)
+        let help = if v.exploring { "Choose a definition in Symbols. Dynamic calls and unsupported syntax may be missing." }
+            else if v.inventory { "Choose Overview for scope and exclusions. Escape clears the search." }
+            else { "Choose Current for the active handoff or History for earlier decisions. Escape clears the search." }
+        Window.text(x+32,239,width-64,76,0xCECBD4,16,2,help)
+    } else {
+        for i in 0..page {
+            let index = i+v.offset
+            if index >= v.rows.len() { break }
+            let row = book.results[v.rows[index]]
+            let y = 220+i*68
+            if index == v.selected {
+                Window.rect(30,y,left-54,64,0x34323C,14)
+                Window.rect(30,y+11,3,42,ink(row),3)
+            }
+            let tag = if row.kind == "file" && !row.issues.is_empty() { "${note_label(row)}    ·    REVIEW  ${row.issues.len()}" }
+                else if row.status == "review" { "${std.text.upper(row.kind)}    /    ${row.id}" } else { note_label(row) }
+            let subtitle = if v.exploring { "$tag   /   ${row.byline}" } else { "${row.topic}    /    $tag" }
+            Window.text(46,y+5,left-86,23,ink(row),12,1,subtitle)
+            Window.text(46,y+28,left-86,27,0xF3ECE2,16,1,row.title)
+        }
+        let f = book.results[v.rows[v.selected]]
+        if v.map_view && v.mode == 0 {
+            paint_spatial_canvas(arch,f.id,x,111,width,h-160,v.pan_x,v.pan_y,v.zoom)
+        } else if v.map_view && v.mode == 1 {
+            paint_dashboard(dash,x,111,width,h-160)
+        } else {
+            note_detail(f,x,width,h,v.reference,v)
+        }
+        Window.text(33,h-81,left-66,28,0xC6C3D0,13,0,"${v.selected+1} of ${v.rows.len()}      ↑ ↓   Move      Ctrl 1–4   Filter")
+        Window.rect(w-224,h-39,194,30,0xF2D6AD,12)
+        Window.text(w-207,h-39,170,30,0x29232A,14,1,if v.notice == "" { "Copy evidence    Enter" } else { v.notice.clone() })
+    }
+    Window.text(32,h-40,left-36,29,0xBBCECE,13,1,v.watch)
+    Window.text(x+6,h-39,width-230,30,0xFFE4BE,14,1,"Recheck files    Ctrl R")
+    Window.present()
+}
+
+pub fn notebook(project: LocalProject) -> bool needs { FileReader, Window, Folder, IndexDisk, std.sys.Fs } fails { Problem, std.Malformed, std.json.Bad } {
+    let monitor = Monitor { files:Map.new(), dirty:Set.new() }
+    if Window.open("Marrow   /   Workspace",0x292A33,0xFBF2E4) == 0 { fail Problem.Incomplete }
+    defer disconnect(mut monitor)
+    let workspace = WorkspaceView { viewing:!project.workspace.is_none() }
+    let v = Notebook { rows:[],inventory:workspace.viewing,can_switch:workspace.viewing && has_notes(project),
+        can_inbox:!project.workspace.is_none(),can_review:project.records != "" && project.reviewer != "" }
+    if project.start_view == "notes" && has_notes(project) {
+        workspace.viewing = false; v.inventory = false
+    } else if project.start_view == "code" && !project.workspace.is_none() {
+        workspace.viewing = true; v.inventory = true; workspace.exploring = true; v.exploring = true
+    } else if project.start_view == "inbox" && !project.workspace.is_none() {
+        workspace.inbox_view = true; v.inbox_view = true
+    } else if project.start_view == "map" && !project.workspace.is_none() {
+        workspace.map_view = true; v.map_view = true; v.mode = 0
+    } else if project.start_view == "dashboard" && !project.workspace.is_none() {
+        workspace.map_view = true; v.map_view = true; v.mode = 1
+    } else if project.start_view == "timeline" && !project.workspace.is_none() {
+        workspace.map_view = true; v.map_view = true; v.mode = 2
+    }
+    let book = live_answer(project,mut workspace,v.mode,mut monitor)?
+    let event: [u64;6] = [0,0,0,0,0,0]
+    let held = ""
+    let held_offset = 0u64
+    let held_page = 0u64
+    find_notes(mut v,book)
+    loop {
+        let action = Window.next(mut event)
+        if action == 0 { break }
+        let w = event[0]
+        let h = event[1]
+        if w < 800 || h < 600 { continue }
+        let x = event[2]
+        let y = event[3]
+        let left = w * 43 / 100
+        let page = (h-302)/68
+        let step = (left-54)/4
+        let automatic = action == 12
+        let toggle = action == 13 || (action == 3 && x >= 30 && x < left-24 && y >= h-40 && y < h-10)
+        let recheck = action == 14 || (action == 3 && x >= left && x < w-255 && y >= h-39 && y < h-9)
+        if automatic && !has_updates(mut monitor) { continue }
+        if toggle {
+            monitor.paused = !monitor.paused
+            monitor.sweep = true
+        }
+        if recheck || action == 11 || action == 10 { monitor.sweep = true }
+        let changed = false
+        v.notice = ""
+        let reserve = if v.can_switch { 94u64 } else { 0u64 }
+        let code_slot = if v.inventory || v.can_switch { 84u64 } else { 0u64 }
+        let inbox_slot = if v.can_inbox { 102u64 } else { 0u64 }
+        let jump_map = v.can_inbox && (action == 22 || (action == 3 && x >= left+reserve+code_slot+inbox_slot+4 && x < left+reserve+code_slot+inbox_slot+82 && y >= 25 && y < 63))
+        let jump_inbox = v.can_inbox && (action == 18 || (action == 3 && x >= left+reserve+code_slot+4 && x < left+reserve+code_slot+100 && y >= 25 && y < 63))
+        let jump_code = (v.inventory || v.can_switch) && (action == 17 || (action == 3 && x >= left+reserve+4 && x < left+reserve+82 && y >= 25 && y < 63))
+        let linked = v.inventory && !v.exploring && !v.inbox_view && !v.map_view && v.can_switch && !v.rows.is_empty() &&
+            !book.results[v.rows[v.selected]].issues.is_empty() &&
+            (action == 16 || (action == 3 && x >= left+31 && x < w-60 && y >= 384 && y < 416))
+        if jump_map {
+            v.map_view = !v.map_view
+            workspace.map_view = v.map_view
+            v.inbox_view = false
+            workspace.inbox_view = false
+            v.exploring = false
+            workspace.exploring = false
+            v.mode = 0
+            v.filter = ""
+            Window.clear_search()
+            monitor.sweep = true
+            changed = true
+        } else if jump_inbox {
+            v.map_view = false
+            workspace.map_view = false
+            v.inbox_view = !v.inbox_view
+            workspace.inbox_view = v.inbox_view
+            v.exploring = false
+            workspace.exploring = false
+            v.mode = 0
+            v.filter = ""
+            Window.clear_search()
+            monitor.sweep = true
+            changed = true
+        } else if jump_code {
+            v.map_view = false
+            workspace.map_view = false
+            v.inbox_view = false
+            workspace.inbox_view = false
+            v.inventory = true
+            workspace.viewing = true
+            v.exploring = !v.exploring
+            workspace.exploring = v.exploring
+            workspace.pivot = ""
+            v.pivot = ""
+            v.mode = 0
+            v.filter = ""
+            Window.clear_search()
+            monitor.sweep = true
+            changed = true
+        } else if linked || (v.can_switch && (action == 15 || (action == 3 && x >= left+4 && x < left+92 && y >= 25 && y < 63))) {
+            v.map_view = false
+            workspace.map_view = false
+            v.inbox_view = false
+            workspace.inbox_view = false
+            v.exploring = false
+            workspace.exploring = false
+            v.focus_file = ""
+            if linked {
+                let picked = book.results[v.rows[v.selected]]
+                if !picked.changes.is_empty() { v.focus_file = picked.changes[0].file.clone() }
+            }
+            Window.clear_search()
+            v.filter = ""
+            workspace.viewing = !workspace.viewing
+            v.inventory = workspace.viewing
+            v.mode = if linked { 2 } else { 0 }
+            changed = true
+        } else if v.can_review && !v.unavailable && !v.rows.is_empty() && v.inbox_view && v.mode == 0 &&
+            (action == 19 || action == 20 || (action == 3 && y >= h-132 && y < h-100 && x >= left+31 && x < left+359)) {
+            let sel = book.results[v.rows[v.selected]]
+            if sel.status == "pending" {
+                let is_accept = action == 19 || (action == 3 && x < left+195)
+                let act = if is_accept { "accept" } else { "reject" }
+                let why = if is_accept { "Approved in Marrow Desktop" } else { "Dismissed in Marrow Desktop" }
+                let pub_res: Option<RecordReceipt> = try publish_record(project,RecordAction { action:move act,actor:project.reviewer.clone(),target:sel.id.clone(),reason:move why })
+                if pub_res.is_some() {
+                    v.notice = if is_accept { "Proposal accepted" } else { "Proposal rejected" }
+                    monitor.sweep = true
+                } else {
+                    v.notice = "Review refused (check citations/author)"
+                }
+            }
+        } else if v.can_review && !v.unavailable && !v.rows.is_empty() && !v.inventory && !v.inbox_view && v.mode == 0 &&
+            (action == 21 || (action == 3 && y >= h-132 && y < h-100 && x >= left+31 && x < left+227)) {
+            let sel = book.results[v.rows[v.selected]]
+            if sel.status == "recorded" {
+                let rev_res: Option<RecordReceipt> = try publish_record(project,RecordAction { action:"reverse",actor:project.reviewer.clone(),target:sel.id.clone(),reason:"Reversed in Marrow Desktop" })
+                if rev_res.is_some() {
+                    v.notice = "Reversed (prior note restored)"
+                    monitor.sweep = true
+                } else {
+                    v.notice = "Undo refused (check citations/author)"
+                }
+            }
+        } else if action == 2 {
+            v.focus_file = ""
+            let raw = std.bytes.Bytes.zeroed(8192)
+            let n = Window.query(mut raw.slice_mut(0,8192))
+            v.filter = std.text.lower(std.text.from_utf8_slice(raw.view_range(0,n))?.trim())
+            if v.exploring { v.mode = 0 }
+            else if v.inventory && v.mode == 0 && !v.filter.is_empty() { v.mode = 2 }
+            changed = true
+        } else if action == 10 || (action == 3 && y >= 164 && y <= 206 && x >= 30 && x < 30+step*4) {
+            v.focus_file = ""
+            if v.exploring && v.mode == 0 {
+                workspace.pivot = if v.rows.is_empty() { "" } else { book.results[v.rows[v.selected]].id.clone() }
+                v.pivot = workspace.pivot.clone()
+            }
+            v.mode = if action == 10 { event[4] } else { (x-30)/step }
+            if v.inventory && (v.exploring || v.mode == 0) { Window.clear_search(); v.filter = "" }
+            changed = true
+        }
+        let recovering = v.unavailable
+        if changed { held = ""; held_offset = 0; held_page = 0 }
+        else if !recovering && !v.rows.is_empty() {
+            held = book.results[v.rows[v.selected]].id.clone()
+            held_offset = v.offset
+            held_page = v.reference
+        }
+        let previous = held.clone()
+        let offset = held_offset
+        if (changed && project.workspace.is_none()) || monitor.paused || !monitor.active { monitor.sweep = true }
+        if !automatic && monitor.active { let _ = has_updates(mut monitor) }
+        let fresh: Option<Answer> = try live_answer(project,mut workspace,v.mode,mut monitor)
+        v.unavailable = fresh.is_none()
+        if fresh is .Some(data) { book = data.clone() }
+        else {
+            // Losing the grant must hide the old view. Never fall back to a
+            // different journal or approve a changed manifest automatically.
+            monitor.partial = true
+            monitor.dirty = Set.new()
+            monitor.sweep = false
+            workspace.current = .None
+            workspace.rendered = .None
+            workspace.cache = CodeSession {}
+            v.pivot = ""
+            workspace.pivot = ""
+            workspace.stamp = ""
+            book = Answer { project:"Locked",revision:"Waiting for access",trust:"",results:[],omitted:[] }
+            v.pending = 0
+        }
+        v.watch = if monitor.paused { "Auto-check paused    /    Resume   Ctrl P" }
+            else if !monitor.active { "Manual checks    /    Retry   Ctrl R" }
+            else if monitor.partial { "Partial watch    /    Retrying   ·   Pause   Ctrl P" }
+            else if !project.workspace.is_none() { "Watching folders    /    Pause   Ctrl P" }
+            else { "Watching citations    /    Pause   Ctrl P" }
+        if project.records != "" {
+            let box_check: Option<Inbox> = try inbox(project,false)
+            v.inbox_count = if box_check is .Some(b) { b.items.len() } else { 0 }
+        }
+        if v.mode != 3 {
+            v.pending = 0
+            for row in book.results { if row.status == "review" { v.pending += 1 } }
+        }
+        find_notes(mut v,book)
+        if !changed && !v.rows.is_empty() {
+            for i in 0..v.rows.len() {
+                if book.results[v.rows[i]].id == previous {
+                    v.selected = i
+                    v.offset = offset
+                    if recovering { v.reference = held_page }
+                    break
+                }
+            }
+            if !recovering && action == 3 && x >= 30 && x < left-24 && y >= 220 && y < 220+page*68 {
+                v.selected = std.num.min(v.offset+(y-220)/68,v.rows.len()-1)
+            }
+            if action == 4 || action == 7 { v.selected -= std.num.min(v.selected,1u64) }
+            if action == 5 || action == 6 { v.selected = std.num.min(v.rows.len()-1,v.selected+1) }
+            if v.selected < v.offset { v.offset = v.selected }
+            if v.selected >= v.offset+page { v.offset = v.selected+1-page }
+            if !recovering && (action == 11 || (action == 3 && x >= w-224 && x < w-30 && y >= h-39 && y < h-9)) {
+                if previous == book.results[v.rows[v.selected]].id {
+                    let exact: Option<Answer> = if v.inventory {
+                        let item = book.results[v.rows[v.selected]].clone()
+                        .Some(Answer { project:book.project.clone(),revision:book.revision.clone(),
+                            results:[move item],omitted:[],trust:book.trust.clone() })
+                    } else { try ask_project(project,"evidence",previous) }
+                    v.notice = "Could not copy"
+                    if exact is .Some(verified) {
+                        if Window.copy(std.json.encode(verified)) == 1 { v.notice = "Evidence copied" }
+                    }
+                } else { v.notice = "Selection changed" }
+            } else if recheck {
+                v.notice = "Files rechecked"
+            }
+        }
+        if changed || v.rows.is_empty() || action == 1 { v.reference = 0 }
+        else {
+            let current = book.results[v.rows[v.selected]]
+            let step_size = ref_count(current,h)
+            let edge = note_edge(current)
+            let nav = action == 3 && y >= edge+10 && y < edge+44 && x >= w-220 && x < w-60
+            if previous != current.id || v.reference >= current.locators.len() { v.reference = 0 }
+            if action == 9 || (nav && x < w-140) { v.reference -= std.num.min(v.reference,step_size) }
+            if (action == 8 || (nav && x >= w-140)) && v.reference+step_size < current.locators.len() { v.reference += step_size }
+        }
+        if v.map_view && v.mode == 0 {
+            let rx = left + 1
+            let rwidth = w - left - 31
+            let bx = rx + rwidth - 246
+            if action == 23 || (action == 3 && y >= 129 && y < 159 && x >= bx+92 && x < bx+126) {
+                v.zoom = std.num.min(200i64,v.zoom + 15)
+            } else if action == 24 || (action == 3 && y >= 129 && y < 159 && x >= bx && x < bx+34) {
+                v.zoom = std.num.max(50i64,v.zoom - 15)
+            } else if action == 25 || (action == 3 && y >= 129 && y < 159 && x >= bx+132 && x < bx+224) {
+                v.zoom = 100; v.pan_x = 0; v.pan_y = 0
+            } else if action == 26 {
+                v.pan_x += 60
+            } else if action == 27 {
+                v.pan_x -= 60
+            } else if action == 28 && x > left + 14 && y > 175 && y < h - 160 {
+                let dx = x.to_i64() - event[4].to_i64()
+                let dy = y.to_i64() - event[5].to_i64()
+                v.pan_x += (dx * 100) / v.zoom
+                v.pan_y += (dy * 100) / v.zoom
+            } else if action == 3 && x > left + 14 && y > 175 && y < h - 160 {
+                if hit_test_map(workspace.arch_map,x.to_i64(),y.to_i64(),(rx+14).to_i64(),175,v.pan_x,v.pan_y,v.zoom) is .Some(ni) {
+                    let target_id = workspace.arch_map.nodes[ni].id
+                    for ri in 0..v.rows.len() {
+                        if book.results[v.rows[ri]].id == target_id {
+                            v.selected = ri
+                            if v.selected < v.offset { v.offset = v.selected }
+                            if v.selected >= v.offset+page { v.offset = v.selected+1-page }
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        paint_notes(book,v,workspace.arch_map,workspace.dash,w,h,left,page)
+    }
+    true
+}
+

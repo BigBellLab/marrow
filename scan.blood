@@ -1,0 +1,139 @@
+namespace marrow
+
+priv fn fingerprint_node(root: str, path: str) -> Node needs { FileReader } {
+    let source = source_text(path)
+    let info: [u64; 5] = [std.u64.MAX,0,0,0,if source { 1 } else { 0 }]
+    let hash = std.bytes.Bytes.zeroed(64)
+    let empty = std.bytes.Bytes.new()
+    if FileReader.read("$root/$path",mut empty.slice_mut(0,0),mut hash.slice_mut(0,64),mut info) != 0 {
+        return Node { path:path.clone(),state:"unavailable" }
+    }
+    Node { path:path.clone(),state:if source { "source" } else { "reference" },
+        identity:"${info[2]}-${info[3]}",size:info[0],lines:info[1],
+        digest:if source { hash.into_str() ?? "" } else { "" } }
+}
+
+priv struct ScanContext {
+    base: Tree
+    names: Map<str,u64>
+    dirty: Set<str>
+    sweep: bool
+    examined: u64 = 0
+}
+
+priv fn visit_folder(root: str, relative: str, mut pending: Vec<str>, mut tree: Tree, mut plan: ScanContext)
+    needs { Folder, FileReader, std.sys.Fs } fails { Problem } {
+    let folder = if relative == "" { root.clone() } else { "$root/$relative" }
+    let identity: [u64;2] = [0,0]
+    let lock = Folder.pin(folder,mut identity)
+    if lock == 0 {
+        if relative == "" { fail Problem.BadHeader }
+        tree.paths.push(Node { path:relative.clone(),state:"unavailable" })
+        return
+    }
+    if relative == "" { tree.root = "${identity[0]}-${identity[1]}" }
+    let result: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(folder)
+    let .Some(entries) = result else {
+        let _ = Folder.release(lock)
+        if relative == "" { fail Problem.Incomplete }
+        tree.paths.push(Node { path:relative.clone(),state:"unavailable" })
+        return
+    }
+    tree.folders += 1
+    for entry in entries {
+        let name = entry.name
+        if std.text.ascii_lower_str(name) == ".git" {
+            tree.repositories.push(if relative == "" { "." } else { relative.clone() })
+            continue
+        }
+        let path = if relative == "" { name.clone() } else { "$relative/$name" }
+        if !discoverable(path) { tree.withheld += 1; continue }
+        match entry.kind {
+            .Symlink => tree.paths.push(Node { path:path.clone(),state:"link" }),
+            .Dir => {
+                if generated(name) { tree.paths.push(Node { path:path.clone(),state:"excluded" }) }
+                else { pending.push(path.clone()) }
+            },
+            .File => {
+                if !refresh_needed(path,plan.sweep,plan.dirty) {
+                    if plan.names.lookup(path) is .Some(i) {
+                        let old = plan.base.paths[i]
+                        if old.state == "source" || old.state == "reference" {
+                            tree.paths.push(old.clone())
+                            continue
+                        }
+                    }
+                }
+                plan.examined += 1
+                tree.paths.push(fingerprint_node(root,path))
+            },
+            .Other => tree.paths.push(Node { path:path.clone(),state:"other" }),
+        }
+    }
+    if Folder.release(lock) == 0 {
+        if relative == "" { fail Problem.Incomplete }
+        tree.paths.push(Node { path:relative.clone(),state:"unstable" })
+    }
+}
+
+// A read-only scan. The filesystem driver sorts each directory. Keep the
+// traversal iterative, even for deep workspaces. No checkout or Git process.
+priv fn survey(root: str, project: str, mut plan: ScanContext, mut pending: Vec<str>) -> Tree needs { Folder, FileReader, std.sys.Fs } fails { Problem } {
+    let absolute = root.replace("\\","/")
+    if !scan_root_valid(absolute) || !simple_id(project) { fail Problem.BadHeader }
+    let tree = Tree { schema:1,project:project.clone(),root:"",paths:[],repositories:[] }
+    pending.clear()
+    pending.push("")
+    let i = 0u64
+    while i < pending.len() {
+        let path = pending[i].clone()
+        visit_folder(absolute,path,mut pending,mut tree,mut plan)?
+        i += 1
+    }
+    let _ = tree_index(tree)?
+    tree
+}
+
+pub fn inspect_tree(root: str, project: str) -> Tree needs { Folder, FileReader, std.sys.Fs } fails { Problem } {
+    let pending: Vec<str> = []
+    let plan = ScanContext { base:empty_index(project,"").tree, names:Map.new(),dirty:Set.new(),sweep:true }
+    survey(root,project,mut plan,mut pending)?
+}
+
+pub fn discovery_cli() -> u8 needs { Folder, FileReader, std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let a = std.os.args()
+    if a.len() != 3 || !one_of(a[0],["inventory","compare","summary"]) {
+        std.sys.Stdio.write_err_bytes("marrow scan inventory|summary|compare <absolute source folder> <project ID>\nCompare accepts the previous JSON inventory on stdin.\n")?
+        return 1u8
+    }
+    let scanned: Option<Tree> = try inspect_tree(a[1],a[2])
+    let .Some(tree) = scanned else {
+        std.sys.Stdio.write_err_bytes("Cannot verify this scope. Check the approved folder, access and stability.\n")?
+        return 1u8
+    }
+    if a[0] == "compare" {
+        let raw = std.sys.Stdio.read_all_bytes(134217728)?
+        let previous: Option<Tree> = try std.json.decode<Tree>(raw.into_str() ?? "")
+        if previous is .Some(base) {
+            let delta: Option<TreeDelta> = try difference(base,tree)
+            if delta is .Some(data) { std.sys.Stdio.write_out("${std.json.encode(data)}\n")?; return 0u8 }
+        }
+        std.sys.Stdio.write_err_bytes("The inventory is invalid or belongs to another project or root.\n")?
+        return 2u8
+    }
+    if a[0] == "inventory" { std.sys.Stdio.write_out("${std.json.encode(tree)}\n")? }
+    else {
+        let sources = 0u64
+        let refs = 0u64
+        let skipped = 0u64
+        let uncertain = 0u64
+        for n in tree.paths {
+            if n.state == "source" { sources += 1 }
+            else if n.state == "reference" { refs += 1 }
+            else if uncertain_state(n.state) { uncertain += 1 }
+            else { skipped += 1 }
+        }
+        std.sys.Stdio.write_out("${tree.project}   /   ${tree.folders} folders   /   ${tree.repositories.len()} Git markers\n$sources source fingerprints   /   $refs metadata only\n$uncertain uncertain   /   $skipped excluded or linked   /   ${tree.withheld} private\n")?
+    }
+    0u8
+}

@@ -1,0 +1,177 @@
+namespace marrow
+
+@derive(Copy, std.Json)
+pub struct CallLink {
+    pub from: u64
+    pub to: u64
+    pub line: u64
+    pub called: bool
+}
+
+@derive(std.Json)
+pub struct SourceSpot {
+    pub file: str
+    pub digest: str
+    pub label: str
+    pub kind: str
+    pub line: u64
+    pub symbol: str
+    pub matches: Vec<str> = []
+    pub possible: u64 = 0
+    pub incoming: Vec<CallLink> = []
+    pub outgoing: Vec<CallLink> = []
+}
+
+@derive(std.Json)
+pub struct CodeGraph {
+    pub spots: Vec<SourceSpot> = []
+    pub partial: Vec<str> = []
+    pub skipped: u64 = 0
+    pub analyzed: u64 = 0
+}
+
+priv struct Resolution {
+    names: Map<str,u64>
+    ambiguous: Set<str>
+    files: Set<str>
+}
+
+priv fn declare(mut r: Resolution, id: str, n: u64) {
+    if r.names.contains(id) { let _ = r.ambiguous.insert(id.clone()) }
+    else { r.names.insert(id.clone(),n) }
+}
+
+priv fn relative_module(from: str, spec: str, files: Set<str>) -> Option<str> {
+    if spec.starts_with("crate/") {
+        let rest = "${spec[6..spec.len()]}"
+        let results: Vec<str> = []
+        for candidate in ["src/$rest.rs","src/$rest/mod.rs","$rest.rs","$rest/mod.rs"] {
+            if files.contains(candidate) { results.push(candidate.clone()) }
+        }
+        if results.len() == 1 { return .Some(results[0].clone()) }
+        return .None
+    }
+    if !spec.starts_with("./") && !spec.starts_with("../") { return .None }
+    let parts = from.split("/")
+    let path: Vec<str> = []
+    for i in 0..parts.len()-1 { path.push(parts[i].clone()) }
+    for token in spec.split("/") {
+        if token == "." { continue }
+        if token == ".." {
+            if path.is_empty() { return .None }
+            let _ = path.pop() ?? ""
+        } else if simple_id(token) { path.push(token.clone()) }
+        else { return .None }
+    }
+    if path.is_empty() { return .None }
+    let base = std.text.join(path,"/")
+    let results: Vec<str> = []
+    if files.contains(base) { results.push(base.clone()) }
+    if base.ends_with(".js") {
+        let ts = "${base[0..base.len()-3]}.ts"
+        if files.contains(ts) { results.push(move ts) }
+        let tsx = "${base[0..base.len()-3]}.tsx"
+        if files.contains(tsx) { results.push(move tsx) }
+    } else if !base.ends_with(".ts") && !base.ends_with(".tsx") && !base.ends_with(".rs") && !base.ends_with(".py") {
+        for suffix in [".ts",".tsx",".js",".jsx",".mjs",".cjs",".rs","/mod.rs",".py","/__init__.py","/index.ts","/index.tsx","/index.js"] {
+            if files.contains("$base$suffix") { results.push("$base$suffix") }
+        }
+    }
+    if results.len() != 1 { return .None }
+    .Some(results[0].clone())
+}
+
+priv fn lookup_spot(source: ParsedUnit, r: Resolution, name: str) -> Option<u64> {
+    let own = "local/${source.path}::$name"
+    if r.ambiguous.contains(own) { return .None }
+    if r.names.lookup(own) is .Some(id) { return .Some(id) }
+    if source.blood {
+        let scoped = "ns/${source.scope}.$name"
+        let qualified = "ns/$name"
+        if r.ambiguous.contains(scoped) || r.ambiguous.contains(qualified) { return .None }
+        if r.names.lookup(scoped) is .Some(id) { return .Some(id) }
+        if name.contains(".") { return r.names.lookup(qualified) }
+        return .None
+    }
+    if source.path.ends_with(".sql") {
+        let sql_key = "sql/$name"
+        if !r.ambiguous.contains(sql_key) {
+            if r.names.lookup(sql_key) is .Some(id) { return .Some(id) }
+        }
+    }
+    let found: Option<u64> = .None
+    for spec in source.imports {
+        if spec.alias != name { continue }
+        if !found.is_none() { return .None }
+        let .Some(path) = relative_module(source.path,spec.source,r.files) else { return .None }
+        let key = "export/$path::${spec.name}"
+        if r.ambiguous.contains(key) { return .None }
+        let .Some(n) = r.names.lookup(key) else { return .None }
+        found = .Some(n)
+    }
+    found
+}
+
+// Rebind against the entire active set. Never retain a target from a removed
+// file or guess an edge from an unqualified project-wide search.
+pub fn link_units(units: Vec<ParsedUnit>) -> CodeGraph fails { Problem } {
+    let graph = CodeGraph { analyzed:units.len() }
+    let r = Resolution { names:Map.new(),ambiguous:Set.new(),files:Set.new() }
+    let ordered: Vec<str> = []
+    let positions: Map<str,u64> = Map.new()
+    for ix in 0..units.len() {
+        let path = units[ix].path
+        if positions.contains(path) { fail Problem.InvalidLink }
+        positions.insert(path.clone(),ix)
+        ordered.push(path.clone())
+    }
+    ordered.sort()
+    for path in ordered {
+        let .Some(pos) = positions.lookup(path) else { fail Problem.InvalidLink }
+        let u = units[pos]
+        if !discoverable(u.path) || r.files.contains(u.path) { fail Problem.InvalidLink }
+        r.files.insert(u.path.clone())
+        if u.incomplete { graph.partial.push(u.path.clone()) }
+        for d in u.definitions {
+            let i = graph.spots.len()
+            graph.spots.push(SourceSpot { file:u.path.clone(),digest:u.digest.clone(),label:d.name.clone(),
+                kind:d.kind.clone(),symbol:d.foreign.clone(),line:d.line,possible:d.dynamic })
+            if d.kind == "test" { continue }
+            declare(mut r,"local/${u.path}::${d.name}",i)
+            if u.blood && u.scope != "" {
+                declare(mut r,"ns/${u.scope}.${d.name}",i)
+            } else if u.path.ends_with(".sql") && d.visible {
+                declare(mut r,"sql/${d.name}",i)
+            } else if d.visible {
+                declare(mut r,"export/${u.path}::${d.name}",i)
+            }
+        }
+    }
+    let foreign: Map<str,Vec<str>> = Map.new()
+    for d in graph.spots {
+        if d.kind != "candidate" { continue }
+        let found = foreign.lookup(d.label) ?? []
+        found.push("${d.file}#L${d.line}")
+        foreign.insert(d.label.clone(),move found)
+    }
+    let i = 0u64
+    for path in ordered {
+        let .Some(pos) = positions.lookup(path) else { fail Problem.InvalidLink }
+        let u = units[pos]
+        for d in u.definitions {
+            if d.foreign != "" { graph.spots[i].matches = foreign.lookup(d.foreign) ?? [] }
+            for req in d.requests {
+                let .Some(to) = lookup_spot(u,r,req.name) else {
+                    if req.invoked { graph.spots[i].possible += 1 }
+                    continue
+                }
+                if req.invoked && one_of(graph.spots[to].kind,["value","type"]) { graph.spots[i].possible += 1; continue }
+                let edge = CallLink { from:i,to:to,line:req.line,called:req.invoked }
+                graph.spots[i].outgoing.push(edge)
+                graph.spots[to].incoming.push(move edge)
+            }
+            i += 1
+        }
+    }
+    graph
+}

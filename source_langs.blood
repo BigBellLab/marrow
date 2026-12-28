@@ -1,0 +1,472 @@
+namespace marrow
+
+// Language-specific structural parsers for Rust, Python, SQL, Markdown, and Configs,
+// plus enhanced TypeScript/JavaScript route/event/test/arrow extraction.
+// Every parser stays strictly local, deterministic, and flags unsupported syntax honestly.
+
+priv fn is_ts_js(path: str) -> bool {
+    let low = std.text.ascii_lower_str(path)
+    low.ends_with(".ts") || low.ends_with(".tsx") || low.ends_with(".mts") ||
+        low.ends_with(".js") || low.ends_with(".jsx") || low.ends_with(".mjs") || low.ends_with(".cjs")
+}
+
+priv fn is_config_file(path: str) -> bool {
+    let low = std.text.ascii_lower_str(path)
+    low.ends_with(".json") || low.ends_with(".toml") || low.ends_with(".yaml") || low.ends_with(".yml")
+}
+
+priv fn is_markdown(path: str) -> bool {
+    let low = std.text.ascii_lower_str(path)
+    low.ends_with(".md") || low.ends_with(".mdx")
+}
+
+priv fn parse_rust_unit(words: Vec<Word>, mut unit: ParsedUnit) fails { Problem } {
+    let i = 0u64
+    let next_test = false
+    let next_route = false
+    while i < words.len() {
+        // Attributes like #[test], #[tokio::test], #[tauri::command]
+        if is_word(words,i,"#") && is_word(words,i+1,"[") {
+            let close = close_pair(words,i+1,"[","]")?
+            let attr = ""
+            for k in (i+2)..close { attr.push(words[k].text) }
+            if attr == "test" || attr.ends_with("::test") { next_test = true }
+            if attr.contains("tauri::command") || attr.contains("get(") || attr.contains("post(") { next_route = true }
+            i = close + 1
+            continue
+        }
+        // use crate::foo::bar; or use super::foo::{a, b};
+        if is_word(words,i,"use") {
+            let line_start = i + 1
+            let semi = line_start
+            while semi < words.len() && !is_word(words,semi,";") { semi += 1 }
+            if semi < words.len() {
+                // Collect path prefix segments up to final identifier or brace group
+                let segs: Vec<str> = []
+                let p = line_start
+                while p < semi && !is_word(words,p,"{") {
+                    if words[p].name { segs.push(words[p].text.clone()) }
+                    else if is_word(words,p,"*") { unit.incomplete = true }
+                    p += 1
+                }
+                if is_word(words,p,"{") {
+                    let close = close_pair(words,p,"{","}")?
+                    let mod_path = rust_module_path(segs)
+                    let k = p + 1
+                    while k < close {
+                        if words[k].name {
+                            let sym = words[k].text.clone()
+                            let alias = sym.clone()
+                            if k+2 < close && is_word(words,k+1,"as") && words[k+2].name {
+                                alias = words[k+2].text.clone()
+                                k += 2
+                            }
+                            if mod_path != "" {
+                                unit.imports.push(ImportedName { name:move sym,alias:move alias,source:mod_path.clone() })
+                            }
+                        }
+                        k += 1
+                    }
+                } else if segs.len() >= 2 {
+                    let sym = segs[segs.len()-1].clone()
+                    let prefix = segs.slice(0,segs.len()-1)
+                    let mod_path = rust_module_path(prefix)
+                    if mod_path != "" {
+                        unit.imports.push(ImportedName { name:sym.clone(),alias:move sym,source:move mod_path })
+                    }
+                }
+                i = semi + 1
+                continue
+            }
+        }
+        // struct / enum / trait definitions
+        if one_of(words[i].text,["struct","enum","trait"]) && !words[i].quoted && i+1 < words.len() && words[i+1].name {
+            let pub_vis = i > 0 && is_word(words,i-1,"pub")
+            unit.definitions.push(Definition { name:words[i+1].text.clone(),kind:"type",line:words[i].line,visible:pub_vis })
+            next_test = false
+            next_route = false
+            i += 2
+            continue
+        }
+        // fn definitions (including pub fn, async fn, #[test] fn, #[tauri::command] fn)
+        if is_word(words,i,"fn") && i+1 < words.len() && words[i+1].name {
+            let exposed = (i > 0 && is_word(words,i-1,"pub")) || (i >= 2 && is_word(words,i-1,"async") && is_word(words,i-2,"pub"))
+            let kind = if next_test { "test" } else if next_route { "route" } else { "function" }
+            let item = Definition { name:words[i+1].text.clone(),kind:move kind,line:words[i].line,visible:exposed || next_route }
+            next_test = false
+            next_route = false
+            let start = i + 2
+            while start < words.len() && !is_word(words,start,"(") && !is_word(words,start,"{") && !is_word(words,start,";") { start += 1 }
+            if is_word(words,start,"(") { start = close_pair(words,start,"(",")")? + 1 }
+            while start < words.len() && !is_word(words,start,"{") && !is_word(words,start,";") { start += 1 }
+            if start < words.len() && is_word(words,start,"{") {
+                let end = close_pair(words,start,"{","}")?
+                add_requests(words,i+2,start+1,end,mut item)
+                for k in (start+1)..end {
+                    if words[k].name && is_word(words,k+1,"!") { unit.incomplete = true; break }
+                }
+                unit.definitions.push(move item)
+                i = end + 1
+                continue
+            }
+            // Trait signature without body
+            unit.definitions.push(move item)
+            i = start + 1
+            continue
+        }
+        // Macro invocations indicate potential generated symbols/calls
+        if words[i].name && is_word(words,i+1,"!") { unit.incomplete = true }
+        i += 1
+    }
+}
+
+priv fn rust_module_path(segs: Vec<str>) -> str {
+    if segs.is_empty() { return "" }
+    let start = 0u64
+    let prefix = "./"
+    if segs[0] == "crate" { start = 1; prefix = "crate/" }
+    else if segs[0] == "self" { start = 1; prefix = "./" }
+    else if segs[0] == "super" { start = 1; prefix = "../" }
+    else { return "" }
+    if start >= segs.len() { return "" }
+    let tail = std.text.join(segs.slice(start,segs.len()),"/")
+    "$prefix$tail"
+}
+
+priv fn leading_spaces(line: str) -> u64 {
+    let n = 0u64
+    while n < line.len() {
+        let c = line.byte(n)
+        if c == ' ' { n += 1 }
+        else if c == 9 { n += 4 }
+        else { break }
+    }
+    n
+}
+
+priv fn strip_py_comment(line: str) -> str {
+    let in_s = false
+    let in_d = false
+    let i = 0u64
+    while i < line.len() {
+        let c = line.byte(i)
+        if c == 92 && (in_s || in_d) { i += 2; continue }
+        if c == 39 && !in_d { in_s = !in_s }
+        else if c == '"' && !in_s { in_d = !in_d }
+        else if c == '#' && !in_s && !in_d { return "${line[0..i]}" }
+        i += 1
+    }
+    line.clone()
+}
+
+priv fn scan_py_calls(code: str, line_num: u64, mut def: Definition) {
+    let i = 0u64
+    let in_s = false
+    let in_d = false
+    while i < code.len() {
+        let c = code.byte(i)
+        if c == 92 && (in_s || in_d) { i += 2; continue }
+        if c == 39 && !in_d { in_s = !in_s; i += 1; continue }
+        if c == '"' && !in_s { in_d = !in_d; i += 1; continue }
+        if in_s || in_d { i += 1; continue }
+        if word_start(c) {
+            let start = i
+            i += 1
+            while i < code.len() && word_part(code.byte(i)) { i += 1 }
+            let tok = "${code[start..i]}"
+            if start > 0 && code.byte(start-1) == '.' { continue }
+            if one_of(tok,["def","class","if","elif","else","for","while","return","assert","import","from","as","with","try","except","raise","pass","lambda","in","not","and","or","is","async","await","yield"]) { continue }
+            if one_of(tok,["eval","exec","getattr","__import__"]) { def.dynamic += 1; continue }
+            let p = i
+            while p < code.len() && code.byte(p) == ' ' { p += 1 }
+            if p < code.len() && code.byte(p) == '(' {
+                def.requests.push(TargetUse { name:move tok,line:line_num,invoked:true })
+            }
+            continue
+        }
+        i += 1
+    }
+}
+
+priv fn parse_python_unit(source: str, mut unit: ParsedUnit) {
+    let lines = source.lines()
+    let active_idx: Option<u64> = .None
+    let active_indent = 0u64
+    let pending_route = ""
+    for idx in 0..lines.len() {
+        let line_num = idx + 1
+        let clean = strip_py_comment(lines[idx])
+        let trimmed = clean.trim()
+        if trimmed.is_empty() { continue }
+        let indent = leading_spaces(clean)
+        if active_idx is .Some(_) {
+            if indent <= active_indent { active_idx = .None }
+        }
+        // Route decorators: @app.get("/x") / @router.post("/y")
+        if trimmed.starts_with("@") {
+            if trimmed.contains(".get(") || trimmed.contains(".post(") || trimmed.contains(".put(") ||
+                trimmed.contains(".delete(") || trimmed.contains(".route(") {
+                pending_route = trimmed.clone()
+            }
+            continue
+        }
+        // Imports: from x.y import a, b as c  OR  import x
+        if trimmed.starts_with("from ") && trimmed.contains(" import ") {
+            let after_from = "${trimmed[5..trimmed.len()]}"
+            let parts = after_from.split(" import ")
+            if parts.len() == 2 {
+                let raw_mod = parts[0].trim()
+                let rhs = parts[1].trim()
+                if rhs == "*" { unit.incomplete = true; continue }
+                let mod_src = if raw_mod.starts_with("..") {
+                    let sub = "${raw_mod[2..raw_mod.len()]}"
+                    "../${sub.replace(".","/")}"
+                } else if raw_mod.starts_with(".") {
+                    let sub = "${raw_mod[1..raw_mod.len()]}"
+                    "./${sub.replace(".","/")}"
+                } else { "./${raw_mod.replace(".","/")}" }
+                for piece in rhs.split(",") {
+                    let item = piece.trim()
+                    if item.is_empty() { continue }
+                    let halves = item.split(" as ")
+                    let sym = halves[0].trim()
+                    let alias = if halves.len() == 2 { halves[1].trim() } else { sym.clone() }
+                    if simple_id(sym) && simple_id(alias) {
+                        unit.imports.push(ImportedName { name:move sym,alias:move alias,source:mod_src.clone() })
+                    }
+                }
+            }
+            continue
+        }
+        if trimmed.starts_with("class ") {
+            let rest = trimmed[6..trimmed.len()].trim()
+            let end = 0u64
+            while end < rest.len() && word_part(rest.byte(end)) { end += 1 }
+            if end > 0 {
+                let cname = "${rest[0..end]}"
+                unit.definitions.push(Definition { name:move cname,kind:"type",line:line_num,visible:!rest.starts_with("_") })
+            }
+            pending_route = ""
+            continue
+        }
+        if trimmed.starts_with("def ") || trimmed.starts_with("async def ") {
+            let off = if trimmed.starts_with("async def ") { 10u64 } else { 4u64 }
+            let rest = trimmed[off..trimmed.len()].trim()
+            let end = 0u64
+            while end < rest.len() && word_part(rest.byte(end)) { end += 1 }
+            if end > 0 {
+                let fname = "${rest[0..end]}"
+                let kind = if fname.starts_with("test_") { "test" }
+                    else if pending_route != "" { "route" } else { "function" }
+                let vis = !fname.starts_with("_")
+                let pos = unit.definitions.len()
+                unit.definitions.push(Definition { name:move fname,kind:move kind,line:line_num,visible:vis })
+                active_idx = .Some(pos)
+                active_indent = indent
+            }
+            pending_route = ""
+            continue
+        }
+        if active_idx is .Some(di) {
+            scan_py_calls(trimmed,line_num,mut unit.definitions[di])
+        }
+    }
+}
+
+priv fn parse_sql_unit(source: str, mut unit: ParsedUnit) {
+    let lines = source.lines()
+    let current_def: Option<u64> = .None
+    for idx in 0..lines.len() {
+        let line_num = idx + 1
+        let raw = lines[idx]
+        let trimmed = raw.trim()
+        if trimmed.is_empty() || trimmed.starts_with("--") { continue }
+        let low = std.text.ascii_lower_str(trimmed)
+        if low.starts_with("create ") {
+            let tokens = trimmed.replace("("," ").replace(";"," ").replace("\"","").replace("`","").split(" ")
+            let clean: Vec<str> = []
+            for t in tokens { if !t.trim().is_empty() { clean.push(t.trim()) } }
+            let k = 1u64
+            if k < clean.len() && std.text.ascii_lower_str(clean[k]) == "or" { k += 2 }
+            if k < clean.len() && one_of(std.text.ascii_lower_str(clean[k]),["unique","temp","temporary","virtual"]) { k += 1 }
+            if k < clean.len() {
+                let obj = std.text.ascii_lower_str(clean[k])
+                if one_of(obj,["table","view","index","function","trigger"]) {
+                    k += 1
+                    if k+2 < clean.len() && std.text.ascii_lower_str(clean[k]) == "if" { k += 3 }
+                    if k < clean.len() {
+                        let name = clean[k].clone()
+                        let kind = if obj == "trigger" { "event" } else if obj == "function" { "function" } else { "type" }
+                        let pos = unit.definitions.len()
+                        unit.definitions.push(Definition { name:move name,kind:move kind,line:line_num,visible:true })
+                        current_def = .Some(pos)
+                    }
+                }
+            }
+        }
+        if current_def is .Some(di) {
+            if low.contains("references ") {
+                let tokens = trimmed.replace("("," ").replace(")"," ").replace(","," ").replace(";"," ").replace("\"","").split(" ")
+                let clean: Vec<str> = []
+                for t in tokens { if !t.trim().is_empty() { clean.push(t.trim()) } }
+                for m in 0..clean.len() {
+                    if std.text.ascii_lower_str(clean[m]) == "references" && m+1 < clean.len() {
+                        unit.definitions[di].requests.push(TargetUse { name:clean[m+1].clone(),line:line_num,invoked:false })
+                    }
+                }
+            }
+            if trimmed.ends_with(";") { current_def = .None }
+        }
+    }
+}
+
+priv fn parse_markdown_unit(source: str, mut unit: ParsedUnit) {
+    let lines = source.lines()
+    let in_fence = false
+    for idx in 0..lines.len() {
+        let line_num = idx + 1
+        let trimmed = lines[idx].trim()
+        if trimmed.starts_with("```") { in_fence = !in_fence; continue }
+        if in_fence { continue }
+        if trimmed.starts_with("#") {
+            let p = 0u64
+            while p < trimmed.len() && trimmed.byte(p) == '#' { p += 1 }
+            if p >= 1 && p <= 3 && p < trimmed.len() && trimmed.byte(p) == ' ' {
+                let title = trimmed[p+1..trimmed.len()].trim()
+                if !title.is_empty() {
+                    unit.definitions.push(Definition { name:move title,kind:"section",line:line_num,visible:true })
+                }
+            }
+        }
+    }
+}
+
+priv fn parse_config_unit(path: str, source: str, mut unit: ParsedUnit) {
+    let low = std.text.ascii_lower_str(path)
+    if low.ends_with(".json") {
+        let parsed: Option<std.json.Value> = try std.json.Value.parse(source)
+        let .Some(doc) = parsed else { unit.incomplete = true; return }
+        if doc is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let k = keys.get(i)
+                unit.definitions.push(Definition { name:k.clone(),kind:"config",line:1,visible:true })
+                if k == "scripts" {
+                    let v = values.get(i)
+                    if v is .Object { keys: sk, .. } {
+                        for j in 0..sk.len() {
+                            unit.definitions.push(Definition { name:"script:${sk.get(j)}",kind:"config",line:1,visible:true })
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
+    let lines = source.lines()
+    for idx in 0..lines.len() {
+        let line_num = idx + 1
+        let raw = lines[idx]
+        let trimmed = raw.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") { continue }
+        if low.ends_with(".toml") {
+            if trimmed.starts_with("[") && trimmed.ends_with("]") && trimmed.len() > 2 {
+                let sec = trimmed[1..trimmed.len()-1].trim()
+                if !sec.is_empty() {
+                    unit.definitions.push(Definition { name:move sec,kind:"config",line:line_num,visible:true })
+                }
+            } else if trimmed.contains("=") {
+                let k = trimmed.split("=")[0].trim()
+                if simple_id(k) {
+                    unit.definitions.push(Definition { name:move k,kind:"config",line:line_num,visible:true })
+                }
+            }
+        } else {
+            // YAML top-level keys (indent == 0); flag YAML anchors/aliases honestly.
+            if trimmed.contains(" &") || trimmed.contains(" *") { unit.incomplete = true }
+            if leading_spaces(raw) == 0 && trimmed.contains(":") && !trimmed.starts_with("-") {
+                let k = trimmed.split(":")[0].trim()
+                if simple_id(k) {
+                    unit.definitions.push(Definition { name:move k,kind:"config",line:line_num,visible:true })
+                }
+            }
+        }
+    }
+}
+
+// Parse TS/JS arrow functions: [export] const/let/var name = [async] (...) => { ... }
+priv fn try_ts_arrow(words: Vec<Word>, i: u64, mut unit: ParsedUnit) -> Option<u64> fails { Problem } {
+    let exposed = i > 0 && is_word(words,i-1,"export")
+    let name = words[i+1].text.clone()
+    let p = i + 2
+    if is_word(words,p,":") {
+        while p < words.len() && !is_word(words,p,"=") && !is_word(words,p,";") { p += 1 }
+    }
+    if !is_word(words,p,"=") { return .None }
+    p += 1
+    if is_word(words,p,"async") { p += 1 }
+    if !is_word(words,p,"(") { return .None }
+    let args_start = p
+    let close_args = close_pair(words,p,"(",")")?
+    let q = close_args + 1
+    if is_word(words,q,":") {
+        while q < words.len() && !is_word(words,q,"=>") && !is_word(words,q,";") { q += 1 }
+    }
+    if !is_word(words,q,"=>") { return .None }
+    q += 1
+    if !is_word(words,q,"{") { return .None }
+    let end = close_pair(words,q,"{","}")?
+    let item = Definition { name:move name,kind:"function",line:words[i].line,visible:exposed }
+    add_requests(words,args_start,q+1,end,mut item)
+    scan_ts_body_extras(words,q+1,end,mut unit)?
+    unit.definitions.push(move item)
+    .Some(end+1)
+}
+
+priv fn scan_ts_body_extras(words: Vec<Word>, start: u64, end: u64, mut unit: ParsedUnit) fails { Problem } {
+    let k = start
+    while k < end {
+        if is_word(words,k,"import") && is_word(words,k+1,"(") {
+            unit.incomplete = true
+            k += 2
+            continue
+        }
+        if try_ts_call_block(words,k,mut unit)? is .Some(next_k) {
+            k = next_k
+            continue
+        }
+        k += 1
+    }
+}
+
+// Parse TS/JS Vitest/Jest test/it blocks and HTTP/IPC route/event registrations.
+priv fn try_ts_call_block(words: Vec<Word>, i: u64, mut unit: ParsedUnit) -> Option<u64> fails { Problem } {
+    // test("name", () => { ... }) or it("name", async () => { ... })
+    if one_of(words[i].text,["test","it"]) && !words[i].quoted && is_word(words,i+1,"(") &&
+        i+2 < words.len() && words[i+2].quoted {
+        let close_call = close_pair(words,i+1,"(",")")?
+        let brace = i + 3
+        while brace < close_call && !is_word(words,brace,"{") { brace += 1 }
+        if brace < close_call && is_word(words,brace,"{") {
+            let end_body = close_pair(words,brace,"{","}")?
+            let label = if words[i+2].text != "" { words[i+2].text.clone() } else { "test at line ${words[i].line}" }
+            let item = Definition { name:move label,kind:"test",line:words[i].line,visible:false }
+            add_requests(words,i+3,brace+1,end_body,mut item)
+            unit.definitions.push(move item)
+            return .Some(close_call+1)
+        }
+    }
+    // Routes & events: app.get("/path", handler) / router.post("/path", handler) / ipcMain.handle("ch", handler) / addEventListener("ev", handler)
+    if i+5 < words.len() && words[i].name && is_word(words,i+1,".") && words[i+2].name &&
+        one_of(words[i+2].text,["get","post","put","delete","patch","handle","on","addEventListener"]) &&
+        is_word(words,i+3,"(") && words[i+4].quoted {
+        let close_call = close_pair(words,i+3,"(",")")?
+        let method = words[i+2].text
+        let kind = if one_of(method,["get","post","put","delete","patch"]) { "route" } else { "event" }
+        let label = "$method:${words[i+4].text}"
+        let item = Definition { name:move label,kind:move kind,line:words[i].line,visible:true }
+        add_requests(words,i+4,i+5,close_call,mut item)
+        unit.definitions.push(move item)
+        return .Some(close_call+1)
+    }
+    .None
+}

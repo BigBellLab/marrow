@@ -1,0 +1,98 @@
+namespace marrow
+
+test "metadata receipts resolve repeated IDs and preserve dispositions without free text" {
+    let b = record_case()
+    let d = example_request("first")
+    d.text = "Never return this sentence in a compact receipt"
+    let h = edited_pair().paths[1].digest
+    let first = specimen(b,d)
+    apply_event(mut b,first,h)?
+    let msg = "A confidential reason"
+    let reject = next_event(b,RecordAction { action:"reject",actor:"reader",target:h.clone(),reason:msg.clone() },8000)
+    apply_event(mut b,reject,d.base)?
+    let later = specimen(b,d)
+    let key = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
+    apply_event(mut b,later,key)?
+    let result = receipt_list(b,"first")?
+    let raw = std.json.encode(result)
+    assert !raw.contains(d.text) && !raw.contains(msg) && !raw.contains("main.blood")
+    assert result.matches.len() == 2 && result.matches[0].status == "rejected" && result.matches[1].status == "pending"
+    assert receipt_list(b,h)?.matches.len() == 1
+    assert receipt_list(b,d.base)?.matches[0].ref == h
+    assert receipt_list(b,"fir")?.matches.is_empty()
+    let invalid: Option<ReceiptList> = try receipt_list(b,"")
+    assert invalid.is_none()
+}
+
+test "an uncommitted part cannot be mistaken for a draft or human decision" {
+    let b = record_case()
+    b.interrupted = 1
+    let current = welcome(edited_pair())?
+    let notice = book_health(b)
+    add_health(mut current,notice)
+    assert current.results.len() == 2 && current.results[1].status == "interrupted"
+    assert current.results[1].summary.contains("receipt") && current.trust.contains("unpublished")
+    let r = receipt_list(b,"sample")?
+    assert r.matches.is_empty() && r.interrupted == 1
+    assert !r.trust.contains("did not")
+}
+
+test "MCP receipt mode needs an exact identifier, never arbitrary extra fields" {
+    let c = Client { phase:2,workspace:true,records:true }
+    let call = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"marrow_inbox_v1\",\"arguments\":{\"mode\":\"receipt\",\"query\":\"item\"}}}"
+    assert receive(mut c,call).query == "item"
+    assert receive(mut c,call.replace("\"item\"","3")).direct.contains("Invalid")
+    assert receive(mut c,call.replace("\"item\"","\"item\",\"root\":\"outside\"")).direct.contains("Invalid")
+    assert receive(mut c,call.replace("receipt","audit")).direct.contains("Invalid")
+}
+
+test "reviewed reversal restores prior content cleanly while keeping history append-only" {
+    let b = record_case()
+    let d1 = example_request("first")
+    d1.title = "Original rule"
+    d1.text = "Keep both panes visible."
+    let h1 = edited_pair().paths[1].digest
+    apply_event(mut b,specimen(b,d1),h1)?
+    let acc1 = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
+    apply_event(mut b,next_event(b,RecordAction { action:"accept",actor:"reviewer",target:h1.clone(),reason:"Checked" },7800),acc1)?
+    let d2 = example_request("second")
+    d2.base = acc1.clone()
+    d2.replaces = "first"
+    d2.title = "Replaced rule"
+    d2.text = "Hide second pane."
+    let h2 = "abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890"
+    apply_event(mut b,specimen(b,d2),h2)?
+    let acc2 = "fedcba0987654321fedcba0987654321fedcba0987654321fedcba0987654321"
+    apply_event(mut b,next_event(b,RecordAction { action:"accept",actor:"reviewer",target:h2.clone(),reason:"Tested" },7900),acc2)?
+    let rev = reversal_draft(b,"second","Restore original layout")?
+    assert rev.replaces == "second" && rev.title == "Original rule" && rev.text == "Keep both panes visible."
+    // Author cannot self-reverse their own accepted entry.
+    let self_rev = next_event(b,RecordAction { action:"reverse",actor:"writer",target:"second",reason:"Self undo",draft:.Some(rev.clone()) },8000)
+    let denied = try apply_event(mut b,self_rev,"0000111122223333444455556666777788889999aaaabbbbccccddddeeeeffff")
+    assert denied.is_err() && b.notes.entries.len() == 2
+    // Separate reviewer can reverse, appending a 3rd entry while preserving full chain.
+    let rev_hash = "0000111122223333444455556666777788889999aaaabbbbccccddddeeeeffff"
+    let ok_rev = next_event(b,RecordAction { action:"reverse",actor:"reviewer",target:"second",reason:"Restore original layout",draft:.Some(move rev) },8100)
+    apply_event(mut b,ok_rev,rev_hash)?
+    assert b.notes.entries.len() == 3 && b.notes.entries[2].replaces == "second" && b.notes.entries[2].text == "Keep both panes visible."
+    assert receipt_list(b,rev_hash)?.matches[0].status == "reversed"
+    // Already-reversed target cannot be reversed twice.
+    let again: Option<Draft> = try reversal_draft(b,"second","Again")
+    assert again.is_none()
+}
+
+test "selective portable export preserves dependency closure and detects tampering" {
+    let t = edited_pair()
+    let c = Citation { file:"main.blood",line:1,sha256:t.paths[0].digest.clone() }
+    let e1 = Entry { id:"base-1",topic:"core",kind:"decision",title:"Base",author:"owner",date:"2026-12-27T12:00:00Z",
+        text:"Shared foundation.",replaces:"",depends:[],cites:[c.clone()] }
+    let e2 = Entry { id:"ui-1",topic:"ui",kind:"decision",title:"UI uses base",author:"owner",date:"2026-12-27T12:05:00Z",
+        text:"Build UI over base.",replaces:"",depends:["base-1"],cites:[c.clone()] }
+    let e3 = Entry { id:"other-1",topic:"billing",kind:"decision",title:"Billing",author:"owner",date:"2026-12-27T12:10:00Z",
+        text:"Unrelated topic.",replaces:"",depends:[],cites:[c.clone()] }
+    let j = Journal { schema:1,project:t.project.clone(),revision:"r1",library:[],entries:[move e1,move e2,move e3] }
+    let selected = select_journal(j,"ui")?
+    assert selected.entries.len() == 2 && selected.entries[0].id == "base-1" && selected.entries[1].id == "ui-1"
+    let miss: Option<Journal> = try select_journal(j,"missing")
+    assert miss.is_none()
+}

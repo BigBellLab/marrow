@@ -1,0 +1,208 @@
+namespace marrow
+
+priv struct WorkspaceView {
+    folders: Vec<str> = []
+    current: Option<Observed> = .None
+    stamp: str = ""
+    viewing: bool = false
+    exploring: bool = false
+    inbox_view: bool = false
+    map_view: bool = false
+    pivot: str = ""
+    cache: CodeSession = CodeSession {}
+    rendered: Option<Answer> = .None
+    shown: str = ""
+    arch_map: ArchMap = ArchMap { project:"" }
+    dash: DashboardStats = DashboardStats { project:"",revision:"" }
+}
+
+priv fn collect_dashboard(project: LocalProject, s: Workspace, read: Observed, g: CodeGraph, m: ArchMap) -> DashboardStats
+    needs { Folder, FileReader, IndexDisk, std.sys.Fs } {
+    let st = DashboardStats { project:s.project.clone(),revision:"Rev ${read.index.number} · ${read.index.head[0..10]}",
+        symbols_total:g.spots.len(),capabilities_total:m.total_capabilities,overlap_risks:m.overlap_risks }
+    for n in read.index.tree.paths {
+        if n.state == "source" { st.files_source += 1 }
+        else if uncertain_state(n.state) { st.files_gaps += 1 }
+    }
+    let notes_opt: Option<Answer> = if has_notes(project) { try ask_project(project,"resume","") } else { .None }
+    if notes_opt is .Some(na) {
+        for r in na.results {
+            if r.status == "review" { st.notes_review += 1 }
+            else { st.notes_active += 1 }
+        }
+    }
+    if project.records != "" {
+        let box_opt: Option<Inbox> = try inbox(project,false)
+        if box_opt is .Some(bx) {
+            st.inbox_pending = bx.items.len()
+            st.interrupted_writes = bx.interrupted
+        }
+    }
+    let fb_opt: Option<FactBook> = try read_fact_book(s,"")
+    if fb_opt is .Some(fb) {
+        if fb.git.present {
+            let short = if fb.git.commit.len() >= 8 { "${fb.git.commit[0..8]}" } else { "unborn" }
+            st.git_label = "${fb.git.branch}  ($short)"
+        }
+        let pos = fb.facts.len()
+        while pos > 0 {
+            pos -= 1
+            if fb.facts[pos].kind == "test-run" {
+                st.last_test = fb.facts[pos].summary.clone()
+                break
+            }
+        }
+    }
+    let sb_opt: Option<SessionBoard> = try read_session_board(s,IndexDisk.clock())
+    if sb_opt is .Some(sb) {
+        st.sessions_active = sb.active.len()
+        st.lease_conflicts = sb.conflicts.len()
+        if !sb.recent_handoffs.is_empty() {
+            let h = sb.recent_handoffs[sb.recent_handoffs.len()-1]
+            st.last_handoff = "${h.session_id} (${h.harness}): ${h.handoff}"
+        }
+    }
+    let j_opt: Option<Journal> = if has_notes(project) { try read_grant(project) } else { .None }
+    let rrep = distill_rules(s.project,j_opt,fb_opt)
+    st.rules_proposed = rrep.proposed_count
+    st.rules_retire = rrep.retire_count
+    let hist_opt: Option<Vec<DietTelemetry>> = try read_diet_history(s)
+    st.diet_precision = precision_percent(hist_opt ?? [])
+    st
+}
+
+priv fn inbox_to_answer(box: Inbox, history: bool) -> Answer {
+    let rows: Vec<Finding> = []
+    for item in box.items {
+        let locs: Vec<str> = ["Proposal   ${item.ref}","Base   ${item.draft.base}"]
+        if item.receipt != "" { locs.push("Receipt   ${item.receipt}") }
+        for c in item.draft.cites { locs.push("${c.file}#L${c.line}   ${c.sha256}") }
+        let issues: Vec<str> = []
+        if item.status == "stale-base" { issues.push("Base advanced since draft — inspect before deciding") }
+        if item.status == "check-evidence" { issues.push("Citation changed on disk — cannot accept until refreshed") }
+        let by = if item.reviewer != "" { "${item.author}   /   reviewed by ${item.reviewer} (${item.reason})" }
+            else { "Proposed by ${item.author}   /   awaiting review" }
+        rows.push(Finding { id:item.ref.clone(),topic:item.draft.topic.clone(),kind:item.draft.kind.clone(),
+            status:item.status.clone(),title:"${item.draft.title}   [${item.draft.id}]",
+            summary:item.draft.text.clone(),byline:move by,replaces:item.draft.replaces.clone(),
+            depends:item.draft.depends.clone(),issues:move issues,locators:move locs })
+    }
+    let short = if box.head.len() >= 10 { "${box.head[0..10]}" } else { box.head.clone() }
+    let label = if history { "Audit" } else { "Inbox" }
+    Answer { project:box.project.clone(),revision:"$label   /   $short",trust:box.trust.clone(),
+        results:move rows,omitted:[] }
+}
+
+priv fn files_mode(index: u64) -> str {
+    if index == 1 { return "changes" }
+    if index == 2 { return "files" }
+    if index == 3 { return "gaps" }
+    "coverage"
+}
+
+priv fn same_folders(old: Vec<str>, fresh: Vec<str>) -> bool {
+    if old.len() != fresh.len() { return false }
+    for i in 0..old.len() { if old[i] != fresh[i] { return false } }
+    true
+}
+
+priv fn attach_roots(s: Workspace, dirs: Vec<str>, project: LocalProject, mut monitor: Monitor)
+    needs { FileReader, Window, Folder, std.sys.Fs } fails { Problem, std.Malformed, std.json.Bad } {
+    if !has_notes(project) {
+        disconnect(mut monitor)
+        if !monitor.paused { monitor.active = Window.tick(450) == 1 }
+    } else {
+        let j = read_grant(project)?
+        if j.entries.is_empty() {
+            disconnect(mut monitor)
+            if !monitor.paused { monitor.active = Window.tick(450) == 1 }
+        } else { connect(mut monitor,project,j,timeline(j)?) }
+    }
+    if !monitor.active { return }
+    if project.records != "" {
+        let changes = Window.subscribe("${project.records}/signal")
+        if changes == 0 { monitor.partial = true }
+        monitor.sources.push(Subscription { folder:"",token:changes })
+    }
+    for dir in dirs {
+        let prefix = if dir == "" { "" } else { "$dir/" }
+        let token = Window.subscribe("${s.source}/${prefix}signal")
+        if token == 0 { monitor.partial = true }
+        monitor.sources.push(Subscription { folder:prefix.clone(),token:token })
+    }
+}
+
+// On a newly discovered folder, subscribe first and reconcile a second time.
+// Signals arriving during the reconciliation remain armed for the next tick.
+priv fn live_answer(project: LocalProject, mut state: WorkspaceView, mode: u64, mut monitor: Monitor) -> Answer
+    needs { FileReader, Window, Folder, IndexDisk, std.sys.Fs } fails { Problem, std.Malformed, std.json.Bad } {
+    let .Some(s) = project.workspace else { return observed_answer(project,tab_mode(mode),mut monitor)? }
+    if has_notes(project) {
+        let journal = read_grant(project)?
+        if journal.project != s.project { fail Problem.InvalidLink }
+    }
+    if monitor.sweep || monitor.dirty.len() > 0 || state.current.is_none() {
+        let fresh: Vec<str> = []
+        let prior = if monitor.sweep { "" } else { state.stamp.clone() }
+        let data = update_index(s,false,monitor.dirty,prior,mut fresh)?
+        if monitor.sweep || !same_folders(state.folders,fresh) {
+            attach_roots(s,fresh,project,mut monitor)?
+            if monitor.active {
+                let new_folders: Vec<str> = []
+                let verified = update_index(s,false,Set.new(),"",mut new_folders)?
+                if !same_folders(fresh,new_folders) { monitor.partial = true }
+                data = move verified
+            }
+        }
+        for item in data.index.tree.paths {
+            if uncertain_state(item.state) { monitor.partial = true; break }
+        }
+        if data.index.head != state.stamp || monitor.sweep { state.rendered = .None }
+        state.stamp = data.index.head.clone()
+        state.current = .Some(move data)
+        state.folders = move fresh
+        monitor.sweep = false
+        monitor.dirty = Set.new()
+    }
+    if state.map_view {
+        let .Some(read) = state.current else { fail Problem.Incomplete }
+        let g = linked_code(s.source,read.index,mut state.cache)?
+        let m = build_arch_map(s.project,read.index.tree,g)
+        state.arch_map = m.clone()
+        state.dash = collect_dashboard(project,s,read,g,m)
+        if mode == 2 {
+            let j_opt: Option<Journal> = if has_notes(project) { try read_grant(project) } else { .None }
+            return timeline_answer(s.project,read.index.tree,read.index.delta,j_opt)
+        }
+        return map_to_answer(m)
+    }
+    if state.inbox_view {
+        if mode == 2 { return facts_answer(read_fact_book(s,"")?) }
+        if mode == 3 { return sessions_answer(read_session_board(s,IndexDisk.clock())?) }
+        if project.records == "" {
+            return Answer { project:s.project.clone(),revision:"Inbox",trust:"Connect a --records store to review proposals.",results:[],omitted:[] }
+        }
+        return inbox_to_answer(inbox(project,mode == 1)?,mode == 1)
+    }
+    if !state.viewing { return ask_project(project,tab_mode(mode),"")? }
+    let .Some(read) = state.current else { fail Problem.Incomplete }
+    if state.exploring {
+        let op = if mode == 1 { "calls" } else if mode == 2 { "callers" }
+            else if mode == 3 { "tests" } else { "symbols" }
+        let request = "$op   ${state.pivot}"
+        if state.shown == request && state.rendered is .Some(last) { return last.clone() }
+        let context = CodeContext { project:s.project.clone(),revision:"Revision ${read.index.number}   /   ${state.stamp[0..10]}" }
+        let g = linked_code(s.source,read.index,mut state.cache)?
+        let target = if mode == 0 { "" } else { state.pivot.clone() }
+        let present = for node in g.spots { if "${node.file}::${node.label}" == target { break true } } else { false }
+        if mode != 0 && !present {
+            return Answer { project:s.project.clone(),revision:context.revision.clone(),results:[],omitted:g.partial.clone(),
+                trust:"Select a current definition in Symbols." }
+        }
+        let answer = code_answer(g,op,target,context)?
+        state.rendered = .Some(answer.clone())
+        state.shown = move request
+        return answer
+    }
+    with_reviews(project,read,files_mode(mode),"")?
+}

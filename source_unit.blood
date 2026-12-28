@@ -1,0 +1,257 @@
+namespace marrow
+
+pub struct TargetUse {
+    pub name: str
+    pub line: u64
+    pub invoked: bool
+}
+
+pub struct Definition {
+    pub name: str
+    pub kind: str
+    pub line: u64
+    pub visible: bool
+    pub foreign: str = ""
+    pub requests: Vec<TargetUse> = []
+    pub dynamic: u64 = 0
+}
+
+pub struct ImportedName {
+    pub name: str
+    pub alias: str
+    pub source: str
+}
+
+pub struct ParsedUnit {
+    pub path: str
+    pub digest: str
+    pub scope: str = ""
+    pub blood: bool
+    pub definitions: Vec<Definition> = []
+    pub imports: Vec<ImportedName> = []
+    pub incomplete: bool = false
+}
+
+priv fn read_import(w: Vec<Word>, start: u64, mut unit: ParsedUnit) -> u64 fails { Problem } {
+    let end = close_pair(w,start,"{","}")?
+    if !is_word(w,end+1,"from") || end+2 >= w.len() || !w[end+2].quoted {
+        unit.incomplete = true
+        return end+1
+    }
+    let p = start+1
+    while p < end {
+        if is_word(w,p,",") { p += 1; continue }
+        if !w[p].name { unit.incomplete = true; break }
+        let name = w[p].text.clone()
+        let alias = name.clone()
+        p += 1
+        if is_word(w,p,"as") && p+1 < end { alias = w[p+1].text.clone(); p += 2 }
+        unit.imports.push(ImportedName { name:move name,alias:move alias,source:w[end+2].text.clone() })
+    }
+    end+3
+}
+
+priv fn add_requests(w: Vec<Word>, args: u64, start: u64, end: u64, mut item: Definition) {
+    let shadowed: Set<str> = Set.new()
+    for i in args..start {
+        if w[i].name && is_word(w,i+1,":") { shadowed.insert(w[i].text.clone()) }
+    }
+    for i in start..end {
+        if !w[i].name { 
+            if is_word(w,i,"]") && is_word(w,i+1,"(") { item.dynamic += 1 }
+            continue
+        }
+        if i > start && is_word(w,i-1,".") { continue }
+        if i > start && one_of(w[i-1].text,["let","const","var","mut","function","fn"]) && !w[i-1].quoted {
+            if !is_word(w,i-1,"mut") || (i >= 2 && is_word(w,i-2,"let")) { shadowed.insert(w[i].text.clone()) }
+            continue
+        }
+        if one_of(w[i].text,["while","if","else","return","assert","for","let","const","try","defer","catch","mut","new","fn","function"]) { continue }
+        let name = w[i].text.clone()
+        let p = i+1
+        while p+1 < end && is_word(w,p,".") && w[p+1].name {
+            name.push(".${w[p+1].text}")
+            p += 2
+        }
+        let call = is_word(w,p,"(")
+        if shadowed.contains(w[i].text) {
+            if call && i+1 == p { item.dynamic += 1 }
+            continue
+        }
+        if !call && !(is_word(w,p,")") || is_word(w,p,",") || is_word(w,p,";") || (i > start && is_word(w,i-1,"="))) { continue }
+        item.requests.push(TargetUse { name:move name,line:w[i].line,invoked:call })
+    }
+}
+
+priv fn add_service(w: Vec<Word>, i: u64, mut unit: ParsedUnit) -> u64 fails { Problem } {
+    if !is_word(w,i+2,"{") { fail Problem.BadRecord }
+    let end = close_pair(w,i+2,"{","}")?
+    let p = i+3
+    while p+2 < end {
+        if !is_word(w,p,"fn") { p += 1; continue }
+        let item = Definition { name:"${w[i+1].text}.${w[p+1].text}",kind:"native",line:w[p].line,visible:true }
+        p += 2
+        while p < end && !is_word(w,p,"=") && !is_word(w,p,"fn") { p += 1 }
+        if p+1 < end && is_word(w,p,"=") && w[p+1].quoted && simple_id(w[p+1].text) {
+            item.foreign = w[p+1].text.clone()
+            p += 2
+        } else { unit.incomplete = true }
+        unit.definitions.push(move item)
+    }
+    end+1
+}
+
+priv fn add_function(w: Vec<Word>, i: u64, mut unit: ParsedUnit) -> u64 fails { Problem } {
+    let check = is_word(w,i,"test")
+    if i+1 >= w.len() || (check && !w[i+1].quoted) || (!check && !w[i+1].name) { fail Problem.BadRecord }
+    let label = if check { "test at line ${w[i].line}" } else { w[i+1].text.clone() }
+    let exposed = i > 0 && (is_word(w,i-1,"pub") || is_word(w,i-1,"export") || (i >= 2 && is_word(w,i-1,"async") && is_word(w,i-2,"export")))
+    let item = Definition { name:move label,line:w[i].line,kind:if check { "test" } else { "function" },visible:exposed }
+    let start = i+2
+    if !check {
+        while start < w.len() && !is_word(w,start,"(") && !is_word(w,start,"{") { start += 1 }
+        if !is_word(w,start,"(") { fail Problem.BadRecord }
+        start = close_pair(w,start,"(",")")?+1
+    }
+    while start < w.len() {
+        if is_word(w,start,";") || is_word(w,start,"fn") || is_word(w,start,"function") { fail Problem.BadRecord }
+        if is_word(w,start,"{") {
+            if start > 0 && (is_word(w,start-1,"needs") || is_word(w,start-1,"fails") || is_word(w,start-1,":")) {
+                start = close_pair(w,start,"{","}")?+1
+                continue
+            }
+            break
+        }
+        start += 1
+    }
+    if start >= w.len() { fail Problem.BadRecord }
+    let end = close_pair(w,start,"{","}")?
+    add_requests(w,i+2,start+1,end,mut item)
+    if !unit.blood { scan_ts_body_extras(w,start+1,end,mut unit)? }
+    unit.definitions.push(move item)
+    end+1
+}
+
+// Choose only visible top-level C definitions. A matching export spelling
+// can guide inspection, but does not prove a binary used the implementation.
+priv fn native_candidates(w: Vec<Word>, mut unit: ParsedUnit) fails { Problem } {
+    let p = 0u64
+    let internal = false
+    while p < w.len() {
+        if is_word(w,p,"static") { internal = true }
+        if is_word(w,p,";") { internal = false }
+        if is_word(w,p,"{") {
+            p = close_pair(w,p,"{","}")?+1
+            internal = false
+            continue
+        }
+        if !internal && p > 0 && w[p].name && is_word(w,p+1,"(") &&
+            (w[p-1].name || is_word(w,p-1,"*")) {
+            let close = close_pair(w,p+1,"(",")")?
+            if is_word(w,close+1,"{") {
+                unit.definitions.push(Definition { name:w[p].text.clone(),kind:"candidate",line:w[p].line,visible:true })
+                p = close+1
+                continue
+            }
+        }
+        p += 1
+    }
+}
+
+pub fn parse_unit(path: str, digest: str, source: str) -> ParsedUnit fails { Problem } {
+    if !discoverable(path) || !identifier(digest,64) { fail Problem.InvalidLink }
+    let low = std.text.ascii_lower_str(path)
+    let blood = low.ends_with(".blood")
+    let c = low.ends_with(".c")
+    let rust = low.ends_with(".rs")
+    let py = low.ends_with(".py")
+    let sql = low.ends_with(".sql")
+    let md = is_markdown(path)
+    let cfg = is_config_file(path)
+    let tsjs = is_ts_js(path)
+    if !blood && !c && !tsjs && !rust && !py && !sql && !md && !cfg { fail Problem.UnknownCommand }
+    let unit = ParsedUnit { path:path.clone(),digest:digest.clone(),blood:blood }
+    let text = if source.starts_with("﻿") { "${source[3..source.len()]}" } else { source.clone() }
+    if py { parse_python_unit(text,mut unit); return unit }
+    if sql { parse_sql_unit(text,mut unit); return unit }
+    if md { parse_markdown_unit(text,mut unit); return unit }
+    if cfg { parse_config_unit(path,text,mut unit); return unit }
+    let words = scan_words(text,blood || rust)?
+    if c { native_candidates(words,mut unit)?; return unit }
+    if rust { parse_rust_unit(words,mut unit)?; return unit }
+    let i = 0u64
+    while i < words.len() {
+        if blood && is_word(words,i,"namespace") && i+1 < words.len() {
+            let line = words[i].line
+            i += 1
+            while i < words.len() && words[i].line == line && (words[i].name || is_word(words,i,".")) {
+                unit.scope.push(words[i].text)
+                i += 1
+            }
+            continue
+        }
+        if !blood && is_word(words,i,"import") {
+            if is_word(words,i+1,"{") {
+                i = read_import(words,i+1,mut unit)?
+                continue
+            }
+            if is_word(words,i+1,"(") {
+                unit.incomplete = true
+                i += 2
+                continue
+            }
+            // Default import: import Foo from "./foo"
+            if i+3 < words.len() && words[i+1].name && is_word(words,i+2,"from") && words[i+3].quoted {
+                let alias = words[i+1].text.clone()
+                unit.imports.push(ImportedName { name:alias.clone(),alias:move alias,source:words[i+3].text.clone() })
+                i += 4
+                continue
+            }
+            // Namespace import: import * as ns from "./foo"
+            if i+5 < words.len() && is_word(words,i+1,"*") && is_word(words,i+2,"as") &&
+                words[i+3].name && is_word(words,i+4,"from") && words[i+5].quoted {
+                unit.incomplete = true
+                i += 6
+                continue
+            }
+        }
+        if !blood && is_word(words,i,"export") && is_word(words,i+1,"*") {
+            unit.incomplete = true
+            i += 2
+            continue
+        }
+        if blood && is_word(words,i,"service") && i > 0 && is_word(words,i-1,"extern") {
+            i = add_service(words,i,mut unit)?
+            continue
+        }
+        if !blood && i+1 < words.len() && !words[i].quoted && one_of(words[i].text,["class","interface"]) && words[i+1].name {
+            let exposed = i > 0 && is_word(words,i-1,"export")
+            unit.definitions.push(Definition { name:words[i+1].text.clone(),kind:"type",line:words[i].line,visible:exposed })
+            i += 2
+            continue
+        }
+        if !blood && i+2 < words.len() && !words[i].quoted &&
+            one_of(words[i].text,["let","const","var","type"]) && words[i+1].name &&
+            (is_word(words,i+2,"=") || is_word(words,i+2,":")) {
+            if !is_word(words,i,"type") {
+                if try_ts_arrow(words,i,mut unit)? is .Some(next_i) { i = next_i; continue }
+            }
+            let kind = if is_word(words,i,"type") { "type" } else { "value" }
+            unit.definitions.push(Definition { name:words[i+1].text.clone(),kind:move kind,line:words[i].line,
+                visible:i > 0 && is_word(words,i-1,"export") })
+            i += 2
+            continue
+        }
+        if !blood {
+            if try_ts_call_block(words,i,mut unit)? is .Some(next_i) { i = next_i; continue }
+        }
+        if (blood && (is_word(words,i,"fn") || is_word(words,i,"test"))) || (!blood && is_word(words,i,"function")) {
+            i = add_function(words,i,mut unit)?
+            continue
+        }
+        if is_word(words,i,"{") { i = close_pair(words,i,"{","}")?+1; continue }
+        if is_word(words,i,"}") { fail Problem.BadRecord }
+        i += 1
+    }
+    unit
+}

@@ -1,0 +1,228 @@
+namespace marrow
+
+// Portable versioned selective export and verified import.
+// Derived index caches and local machine roots are never exported as authority.
+@derive(std.Json)
+pub struct ExportedEvent {
+    pub hash: str
+    pub event: RecordEvent
+}
+
+@derive(std.Json)
+pub struct PortableBundle {
+    pub schema: u64 = 1
+    pub format: str = "marrow-portable-v1"
+    pub project: str
+    pub exported_at: u64 = 0
+    pub topics: Vec<str> = []
+    pub journal: Journal
+    pub events: Vec<ExportedEvent> = []
+    pub content_sha256: str = ""
+}
+
+@derive(std.Json)
+pub struct ImportSummary {
+    pub schema: u64 = 1
+    pub project: str
+    pub verified_sha256: str
+    pub entries_total: u64
+    pub entries_matched_disk: u64
+    pub entries_needing_review: u64
+    pub proposals_queued: u64
+    pub skipped_existing: u64
+    pub topics: Vec<str> = []
+    pub trust: str
+}
+
+priv fn parse_topic_filter(raw: str) -> Vec<str> fails { Problem } {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    if raw.trim().is_empty() { return out }
+    for part in raw.split(",") {
+        let name = part.trim()
+        if name.is_empty() { continue }
+        if !simple_id(name) { fail Problem.BadRecord }
+        if seen.insert(name.clone()) { out.push(move name) }
+    }
+    if out.is_empty() { fail Problem.BadRecord }
+    out
+}
+
+pub fn select_journal(journal: Journal, topic_filter: str) -> Journal fails { Problem } {
+    let wanted = parse_topic_filter(topic_filter)?
+    if wanted.is_empty() || journal.entries.is_empty() {
+        return Journal { schema:1,project:journal.project.clone(),revision:journal.revision.clone(),
+            library:[],entries:journal.entries.clone() }
+    }
+    let links = timeline(journal)?
+    let wanted_set: Set<str> = Set.new()
+    for t in wanted { wanted_set.insert(t.clone()) }
+    let keep: Set<str> = Set.new()
+    for e in journal.entries {
+        if wanted_set.contains(e.topic) { keep.insert(e.id.clone()) }
+    }
+    if keep.is_empty() { fail Problem.NoMatch }
+    // timeline() guarantees replaces and depends always point to earlier entries,
+    // so one reverse pass collects the full valid closure in O(N).
+    let pos = journal.entries.len()
+    while pos > 0 {
+        pos -= 1
+        let e = journal.entries[pos]
+        if !keep.contains(e.id) { continue }
+        if e.replaces != "" { keep.insert(e.replaces.clone()) }
+        for dep in e.depends { keep.insert(dep.clone()) }
+    }
+    let kept: Vec<Entry> = []
+    for e in journal.entries {
+        if keep.contains(e.id) { kept.push(e.clone()) }
+    }
+    let selected = Journal { schema:1,project:journal.project.clone(),revision:journal.revision.clone(),
+        library:[],entries:move kept }
+    let _ = timeline(selected)?
+    let _ = links
+    selected
+}
+
+pub fn make_bundle(journal: Journal, events: Vec<ExportedEvent>, topic_filter: str, stamp: u64) -> PortableBundle
+    needs { FileReader } fails { Problem } {
+    let topics = parse_topic_filter(topic_filter)?
+    let selected = select_journal(journal,topic_filter)?
+    let kept_ids: Set<str> = Set.new()
+    for e in selected.entries { kept_ids.insert(e.id.clone()) }
+    let filtered_events: Vec<ExportedEvent> = []
+    if topics.is_empty() {
+        filtered_events = events.clone()
+    } else {
+        let kept_refs: Set<str> = Set.new()
+        for ev in events {
+            if ev.event.proposal is .Some(d) {
+                if kept_ids.contains(d.id) {
+                    kept_refs.insert(ev.hash.clone())
+                    filtered_events.push(ev.clone())
+                }
+            } else if kept_refs.contains(ev.event.target) {
+                filtered_events.push(ev.clone())
+            }
+        }
+    }
+    let bundle = PortableBundle { project:selected.project.clone(),exported_at:stamp,topics:move topics,
+        journal:move selected,events:move filtered_events,content_sha256:"" }
+    bundle.content_sha256 = digest_bytes(std.json.encode(bundle))?
+    bundle
+}
+
+pub fn verify_bundle(raw: str) -> PortableBundle needs { FileReader } fails { Problem, std.json.Bad } {
+    let bundle = std.json.decode<PortableBundle>(raw)?
+    if bundle.schema != 1 || bundle.format != "marrow-portable-v1" || !simple_id(bundle.project) ||
+        !identifier(bundle.content_sha256,64) || bundle.journal.project != bundle.project { fail Problem.BadHeader }
+    for t in bundle.topics { if !simple_id(t) { fail Problem.BadRecord } }
+    let check = bundle.clone()
+    check.content_sha256 = ""
+    let actual = digest_bytes(std.json.encode(check))?
+    if actual != bundle.content_sha256 { fail Problem.BadHeader }
+    if !bundle.journal.entries.is_empty() {
+        let _ = timeline(bundle.journal)?
+        for e in bundle.journal.entries {
+            for c in e.cites {
+                if !allowed_reference(c.file) || !discoverable(c.file) { fail Problem.InvalidLink }
+                for part in c.file.split("/") { if generated(part) { fail Problem.InvalidLink } }
+            }
+        }
+    }
+    for ev in bundle.events {
+        if !identifier(ev.hash,64) { fail Problem.BadRecord }
+        if digest_bytes(std.json.encode(ev.event))? != ev.hash { fail Problem.BadHeader }
+    }
+    bundle
+}
+
+priv fn read_committed_events(p: LocalProject) -> Vec<ExportedEvent>
+    needs { Folder, FileReader, std.sys.Fs } fails { Problem, std.json.Bad } {
+    let out: Vec<ExportedEvent> = []
+    if p.records == "" { return out }
+    let dir = record_folder(p)?
+    defer unpin_directory(dir)
+    let list = parts_in(p.records)?
+    let left = p.allowance
+    for i in 0..list.ordered.len() {
+        let .Some(name) = list.ordered.lookup(i+1) else { fail Problem.InvalidLink }
+        let body = read_part(p.records,name,left)?
+        if body.len() == 0 || body.len() > left { fail Problem.Incomplete }
+        left -= body.len()
+        let ev = std.json.decode<RecordEvent>(body)?
+        let h = name.split("-")[1].split(".")[0].clone()
+        out.push(ExportedEvent { hash:move h,event:move ev })
+    }
+    out
+}
+
+priv fn export_project(p: LocalProject, topic_filter: str) -> PortableBundle
+    needs { Folder, FileReader, std.sys.Fs, IndexDisk } fails { Problem, std.Malformed, std.json.Bad } {
+    let journal = read_grant(p)?
+    let events = read_committed_events(p)?
+    make_bundle(journal,events,topic_filter,IndexDisk.clock())?
+}
+
+priv fn import_bundle(p: LocalProject, raw: str, actor: str, queue: bool) -> ImportSummary
+    needs { Folder, FileReader, std.sys.Fs, IndexDisk } fails { Problem, std.Malformed, std.json.Bad } {
+    let .Some(s) = p.workspace else { fail Problem.InvalidLink }
+    let bundle = verify_bundle(raw)?
+    let root = if p.root != "" { p.root.clone() } else { s.source.clone() }
+    let existing_ids: Set<str> = Set.new()
+    let prefix = if p.records != "" { record_prefix(p)? } else { "" }
+    if p.records != "" {
+        let book = read_records(p)?
+        for e in book.notes.entries { existing_ids.insert(e.id.clone()) }
+        for row in book.pending { if row.status == "pending" { existing_ids.insert(row.draft.id.clone()) } }
+    } else if p.journal != "" {
+        let j = read_seed(p)?
+        for e in j.entries { existing_ids.insert(e.id.clone()) }
+    }
+    let matched = 0u64
+    let needs_review = 0u64
+    let queued = 0u64
+    let skipped = 0u64
+    if !bundle.journal.entries.is_empty() {
+        let graph = timeline(bundle.journal)?
+        let live: Map<str,Fingerprint> = Map.new()
+        let _ = scan_evidence(root,graph,mut live,true,Set.new())
+        let checked = recall(bundle.journal,graph,live,"history","")?
+        let by_id: Map<str,str> = Map.new()
+        for row in checked.results { by_id.insert(row.id.clone(),row.status.clone()) }
+        for e in bundle.journal.entries {
+            let st = by_id.lookup(e.id) ?? "review"
+            if st == "recorded" { matched += 1 }
+            else if st == "review" { needs_review += 1 }
+            if existing_ids.contains(e.id) {
+                skipped += 1
+                continue
+            }
+            if queue && p.records != "" && st == "recorded" && !graph.successor.contains(e.id) {
+                if !simple_id(actor) { fail Problem.InvalidLink }
+                let book = read_records(p)?
+                let cites: Vec<Citation> = []
+                for c in e.cites {
+                    cites.push(Citation { file:strip_prefix(c.file,prefix),line:c.line,sha256:c.sha256.clone() })
+                }
+                let deps: Vec<str> = []
+                for d in e.depends { if existing_ids.contains(d) { deps.push(d.clone()) } }
+                let rep = if e.replaces != "" && existing_ids.contains(e.replaces) { e.replaces.clone() } else { "" }
+                let draft = Draft { base:book.base.clone(),id:e.id.clone(),topic:e.topic.clone(),kind:e.kind.clone(),
+                    title:e.title.clone(),text:e.text.clone(),replaces:move rep,depends:move deps,cites:move cites }
+                let attempt: Option<RecordReceipt> = try publish_record(p,RecordAction { action:"propose",actor:actor.clone(),draft:.Some(move draft) })
+                if attempt.is_some() {
+                    queued += 1
+                    existing_ids.insert(e.id.clone())
+                }
+            }
+        }
+    }
+    let trust = if queue {
+        "Portable bundle verified by SHA-256. Matching active entries were queued as proposals for separate review; nothing was auto-accepted."
+    } else {
+        "Portable bundle verified by SHA-256 against current disk citations. Read-only check; no records were written."
+    }
+    ImportSummary { project:s.project.clone(),verified_sha256:bundle.content_sha256.clone(),
+        entries_total:bundle.journal.entries.len(),entries_matched_disk:matched,entries_needing_review:needs_review,
+        proposals_queued:queued,skipped_existing:skipped,topics:bundle.topics.clone(),trust:move trust }
+}

@@ -1,0 +1,67 @@
+namespace marrow
+
+priv fn ml_exam(path: str, source: str) -> ParsedUnit fails { Problem } {
+    parse_unit(path,"123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0",source)?
+}
+
+test "Rust resolves crate imports, tauri commands, and unit tests while flagging macros" {
+    let core = ml_exam("src/ledger.rs","pub struct Entry { pub id: u64 }\npub fn write_entry(v: u64) -> u64 { v + 1 }\n#[test]\nfn test_write() { write_entry(2); }\n")?
+    let api = ml_exam("src/api.rs","use crate::ledger::write_entry;\n#[tauri::command]\npub fn save_item(x: u64) -> u64 { println!(\"ok\"); write_entry(x) }\n")?
+    assert api.incomplete
+    let g = link_units([core,api])?
+    let ctx = CodeContext { project:"rs-demo",revision:"1" }
+    let callers = code_answer(g,"callers","src/ledger.rs::write_entry",ctx)?
+    assert callers.results.len() == 2
+    let tests = code_answer(g,"tests","src/ledger.rs::write_entry",ctx)?
+    assert tests.results.len() == 1 && tests.results[0].kind == "test" && tests.results[0].title == "test_write"
+    let route = code_answer(g,"symbols","save_item",ctx)?
+    assert route.results[0].kind == "route"
+}
+
+test "Python resolves relative imports, route decorators, tests, and flags dynamic eval" {
+    let svc = ml_exam("app/pricing.py","def compute_fee(x):\n    return x * 2\n\ndef sneaky(code):\n    return eval(code)\n")?
+    let web = ml_exam("app/routes.py","from .pricing import compute_fee\n\n@app.get(\"/quote\")\ndef quote_handler(n):\n    return compute_fee(n)\n")?
+    let tst = ml_exam("app/test_pricing.py","from .pricing import compute_fee\n\ndef test_fee():\n    assert compute_fee(5) == 10\n")?
+    let g = link_units([svc,web,tst])?
+    let ctx = CodeContext { project:"py-demo",revision:"1" }
+    let callers = code_answer(g,"callers","compute_fee",ctx)?
+    assert callers.results.len() == 2
+    let tests = code_answer(g,"tests","compute_fee",ctx)?
+    assert tests.results.len() == 1 && tests.results[0].title == "test_fee"
+    let route = code_answer(g,"symbols","quote_handler",ctx)?
+    assert route.results[0].kind == "route"
+    let dyn_sym = code_answer(g,"symbols","sneaky",ctx)?
+    assert dyn_sym.results[0].status == "partial"
+}
+
+test "TypeScript arrow functions, Vitest blocks, routes, and dynamic import gaps work cleanly" {
+    let util = ml_exam("src/calc.ts","export const calcTax = (n: number) => { return n * 0.1 }\n")?
+    let srv = ml_exam("src/server.ts","import { calcTax } from './calc'\nexport function wire(app: any) {\n  app.post('/checkout', handleCheckout)\n}\nfunction handleCheckout(x: number) { return calcTax(x) }\nconst lazy = () => import('./late')\n")?
+    let spec = ml_exam("src/calc.test.ts","import { calcTax } from './calc'\nit('computes tax', () => { calcTax(100) })\n")?
+    assert srv.incomplete
+    let g = link_units([util,srv,spec])?
+    let ctx = CodeContext { project:"ts-demo",revision:"1" }
+    let callers = code_answer(g,"callers","calcTax",ctx)?
+    assert callers.results.len() == 2
+    let tests = code_answer(g,"tests","calcTax",ctx)?
+    assert tests.results.len() == 1 && tests.results[0].kind == "test"
+    let routes = code_answer(g,"symbols","post:/checkout",ctx)?
+    assert routes.results.len() == 1 && routes.results[0].kind == "route"
+}
+
+test "SQL schema references, Markdown headings, and JSON/TOML configs index cleanly" {
+    let sql = ml_exam("db/schema.sql","﻿CREATE TABLE users (id INT PRIMARY KEY);\nCREATE TABLE orders (id INT, user_id INT REFERENCES users(id));\n")?
+    let md = ml_exam("docs/plan.md","﻿# Architecture\n## Storage\n```ts\n# not a heading\n```\n")?
+    let pkg = ml_exam("package.json","﻿{\"name\":\"demo\",\"scripts\":{\"build\":\"tsc\",\"test\":\"vitest\"}}")?
+    let toml = ml_exam("Cargo.toml","[package]\nname = \"demo\"\n[dependencies]\nserde = \"1\"\n")?
+    let g = link_units([sql,md,pkg,toml])?
+    let ctx = CodeContext { project:"multi",revision:"1" }
+    let refs = code_answer(g,"references","users",ctx)?
+    assert refs.results.len() == 1 && refs.results[0].title == "orders"
+    let secs = code_answer(g,"symbols","Architecture",ctx)?
+    assert secs.results.len() == 1 && secs.results[0].kind == "section"
+    let scripts = code_answer(g,"symbols","script:build",ctx)?
+    assert scripts.results.len() == 1 && scripts.results[0].kind == "config"
+    let cargo = code_answer(g,"symbols","dependencies",ctx)?
+    assert cargo.results.len() == 1 && cargo.results[0].kind == "config"
+}

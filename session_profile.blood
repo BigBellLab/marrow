@@ -1,0 +1,86 @@
+namespace marrow
+
+// The host supplies a private file and its independently approved digest.
+// There is no discovery of project-provided config and no lookup on PATH.
+@derive(std.Json)
+pub struct ProjectProfile {
+    pub schema: u64
+    pub source: str
+    pub id: str
+    pub store: str
+    pub bytes: u64
+    pub notesRoot: str
+    pub journal: str
+    pub pin: str
+}
+
+priv fn profile_request(p: ProjectProfile, args: Vec<str>) -> Vec<str> fails { Problem } {
+    if args.len() < 3 || args.len() > 5 || p.schema != 1 || p.bytes == 0 { fail Problem.BadHeader }
+    let mode = if args.len() > 3 { args[3].clone() } else { "brief" }
+    if !code_mode(mode) && !one_of(mode,["brief","files","changes","coverage","gaps","facts","sessions","owners","owner-check","pack","rules","review","evidence","resume","history","impact","inbox","audit","receipt","reverse-preview"]) {
+        fail Problem.UnknownCommand
+    }
+    let scope = Workspace { source:p.source.replace("\\","/"),store:p.store.replace("\\","/"),project:p.id.clone(),limit:p.bytes }
+    if !separate_scope(scope) { fail Problem.InvalidLink }
+    let request = ["workspace",scope.source.clone(),p.id.clone(),scope.store.clone(),"${p.bytes}",mode.clone()]
+    if args.len() == 5 { request.push(args[4].clone()) }
+    if p.journal != "" {
+        if !scan_root_valid(p.notesRoot.replace("\\","/")) || !allowed_reference(p.journal) || !identifier(p.pin,64) { fail Problem.BadHeader }
+        request.push("--notes")
+        request.push(p.notesRoot.clone())
+        request.push(p.journal.clone())
+        request.push(p.pin.clone())
+    } else if p.pin != "" || p.notesRoot != "" { fail Problem.BadHeader }
+    request
+}
+
+@derive(std.Json)
+pub struct RecordProfile {
+    pub schema: u64
+    pub workspace: ProjectProfile
+    pub records: str
+    pub bytes: u64
+    pub anchor: str
+}
+
+priv fn read_binding(p: RecordProfile, args: Vec<str>) -> Vec<str> fails { Problem } {
+    if p.schema != 2 || p.bytes == 0 || !identifier(p.anchor,64) { fail Problem.BadHeader }
+    let original = profile_request(p.workspace,args)?
+    let split = if p.workspace.journal == "" { original.len() } else { original.len()-4 }
+    let request = original.slice(0,split)
+    request.push("--anchor")
+    request.push(p.anchor.clone())
+    request.push("--records")
+    request.push(p.records.replace("\\","/"))
+    request.push("${p.bytes}")
+    for i in split..original.len() { request.push(original[i].clone()) }
+    request
+}
+
+priv fn connect_profile(args: Vec<str>) -> Vec<str> needs { FileReader } fails { Problem,std.Malformed,std.json.Bad } {
+    if args.len() < 3 || args.len() > 5 || !identifier(args[2],64) { fail Problem.BadHeader }
+    let file = normalize_slashes(args[1])
+    let parent = parent_scope(file)
+    if !marrow_store_path(file,".marrow-profile") { fail Problem.InvalidLink }
+    let scratch = std.bytes.Bytes.zeroed(131072)
+    let pin = file_status(parent[0..parent.len()-1],file_title(file),mut scratch,131072)?
+    if pin.current != args[2] { fail Problem.BadHeader }
+    let body = scratch.into_str()?
+    let schema = std.json.Value.parse(body)?
+    if schema.get_view("schema") is .Some(v) {
+        if v.as_i64() == .Some(2) { return read_binding(std.json.decode<RecordProfile>(body)?,args)? }
+    }
+    profile_request(std.json.decode<ProjectProfile>(body)?,args)?
+}
+
+test "profile lookups cannot grant a new root or request writes" {
+    let p = ProjectProfile { schema:1,source:"C:/Dev/one",id:"one",store:"C:/temp/Marrow/stores/test.marrow-index",bytes:64000,notesRoot:"",journal:"",pin:"" }
+    assert profile_request(p,["connect","f","sha"])?[5] == "brief"
+    let q = profile_request(p,["connect","f","sha","files","--notes"])?
+    assert q.len() == 7 && q[6] == "--notes"
+    let write: Option<Vec<str>> = try profile_request(p,["connect","f","sha","refresh"])
+    assert write.is_none()
+    p.journal = "missing.json"
+    let bad: Option<Vec<str>> = try profile_request(p,["connect","f","sha"])
+    assert bad.is_none()
+}

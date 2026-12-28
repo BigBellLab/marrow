@@ -1,0 +1,56 @@
+namespace marrow
+
+test "a changed source travels through a diamond to another topic with one review action" {
+    let b = example_journal()
+    b.entries.push(example_entry("left","notes.md","",["new"]))
+    b.entries.push(example_entry("finish","notes.md","",["depends","left"]))
+    b.entries[5].topic = "testing"
+    let g = timeline(b)?
+    let files: Map<str,Fingerprint> = Map.new()
+    let original = b.entries[0].cites[0].sha256.clone()
+    let now = "f123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    files.insert("notes.md",Fingerprint { path:"notes.md",prior:"",current:original.clone(),lines:2 })
+    files.insert("current.md",Fingerprint { path:"current.md",prior:"",current:now.clone(),lines:3 })
+    let report = recall(b,g,files,"review","testing")?
+    assert report.results.len() == 1
+    let search = Notebook { mode:2, rows:[], filter:"current.md" }
+    find_notes(mut search,report)
+    assert search.rows.len() == 1
+    let r = report.results[0]
+    assert r.changes.len() == 1 && r.changes[0].cause == "new"
+    assert r.changes[0].before == original && r.changes[0].after == now
+    assert r.changes[0].file == "current.md" && r.changes[0].line == 2
+    assert r.locators.len() == 2 && r.locators[0] == "notes.md#L2"
+    assert r.locators[1] == "Via new   current.md#L2"
+    assert r.changes[0].reason == "changed" && r.summary.contains("current.md")
+    assert !r.summary.contains("Decision finish") && r.issues.len() == 2
+    assert recall(b,g,files,"resume","")?.results[2].status == "recorded"
+    files.insert("current.md",Fingerprint { path:"current.md",prior:"",current:original.clone(),lines:2 })
+    assert recall(b,g,files,"review","")?.results.is_empty()
+}
+
+test "an inaccessible source and a superseded decision need different actions" {
+    let b = example_journal()
+    b.entries.push(example_entry("obsolete","notes.md","",["old"]))
+    let g = timeline(b)?
+    let files: Map<str,Fingerprint> = Map.new()
+    files.insert("notes.md",Fingerprint { path:"notes.md",prior:"",current:b.entries[0].cites[0].sha256.clone(),lines:2 })
+    let r = recall(b,g,files,"review","")?
+    assert r.results[0].changes[0].reason == "unavailable" && r.results[0].changes[0].after == ""
+    assert r.results[1].changes[0].reason == "unavailable"
+    assert r.results[2].changes[0].reason == "superseded"
+    assert r.results[2].changes[0].replacement == "new"
+    assert !r.results[2].summary.contains("Decision old")
+}
+
+test "a review points at the last decision after two corrections" {
+    let b = example_journal()
+    b.entries.push(example_entry("obsolete","notes.md","",["old"]))
+    b.entries.push(example_entry("latest","notes.md","new",[]))
+    let g = timeline(b)?
+    let files: Map<str,Fingerprint> = Map.new()
+    files.insert("notes.md",Fingerprint { path:"notes.md",prior:"",current:b.entries[0].cites[0].sha256.clone(),lines:2 })
+    let r = recall(b,g,files,"evidence","obsolete")?
+    assert r.results[0].changes[0].replacement == "latest"
+    assert recall(b,g,files,"history","")?.results[0].issues.contains("Replaced by   new")
+}

@@ -1,0 +1,71 @@
+namespace marrow
+
+test "mechanical facts validate structure and stay distinct from human decisions" {
+    let f = MechanicalFact { project:"Demo",root:"1-2",number:1,parent:"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        kind:"test-run",source:"test-runner",status:"passed",summary:"Test run passed (exit 0): blood test",at:1798390000000,
+        branch:"main",commit:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",worktree:"main",command:"blood test",exit_code:0,paths:["records.blood"] }
+    assert valid_fact(f,"Demo","1-2",1,"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    let bad = f.clone()
+    bad.kind = "decision"
+    assert !valid_fact(bad,"Demo","1-2",1,"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    let book = FactBook { project:"Demo",head:"abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890",
+        count:1,git:GitState { present:true,state:"branch",branch:"main",commit:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",worktree:"main" },
+        facts:[move f] }
+    let ans = facts_answer(book)
+    assert ans.results.len() == 2 && ans.results[0].kind == "git" && ans.results[1].kind == "test-run"
+    assert ans.trust.contains("Distinct from human-reviewed decisions")
+    let brief = welcome(edited_pair())?
+    attach_mechanical_summary(mut brief,book)
+    assert brief.results.len() == 3 && brief.results[1].topic == "Mechanical" && brief.results[2].status == "passed"
+}
+
+test "live multi-harness sessions detect overlapping soft leases, expire TTLs and surface handoffs" {
+    let origin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let e1 = SessionEvent { project:"Demo",root:"1-2",number:1,parent:origin.clone(),action:"checkin",
+        session_id:"codex-1",harness:"codex",goal:"Implement parser",paths:["src/parser.blood","src"],ttl_ms:60000,at:1000 }
+    let e2 = SessionEvent { project:"Demo",root:"1-2",number:2,parent:origin.clone(),action:"checkin",
+        session_id:"agy-1",harness:"antigravity",goal:"Edit UI panel",paths:["src/ui.blood"],ttl_ms:60000,at:2000 }
+    let e3 = SessionEvent { project:"Demo",root:"1-2",number:3,parent:origin.clone(),action:"checkin",
+        session_id:"claude-1",harness:"claude-code",goal:"Refactor tests",paths:["tests"],ttl_ms:5000,at:2500 }
+    let e4 = SessionEvent { project:"Demo",root:"1-2",number:4,parent:origin.clone(),action:"checkout",
+        session_id:"claude-1",harness:"claude-code",handoff:"Parser tests green; review UI next.",at:3000 }
+    assert valid_session_event(e1,"Demo","1-2",1,origin)
+    let board = project_sessions("Demo",origin,4,0,[e1.clone(),e2.clone(),e3.clone(),e4.clone()],5000)
+    assert board.active.len() == 2 && board.recent_handoffs.len() == 1
+    assert board.conflicts.len() == 1 && board.conflicts[0].path == "src/ui.blood"
+    assert board.conflicts[0].harness_a == "codex" && board.conflicts[0].harness_b == "antigravity"
+    // After TTL expiry, soft leases auto-expire so crashed agents never lock the repo.
+    let expired = project_sessions("Demo",origin,4,0,[move e1,move e2,move e3,move e4],100000)
+    assert expired.active.is_empty() && expired.conflicts.is_empty() && expired.recent_handoffs.len() == 1
+    let brief = welcome(edited_pair())?
+    attach_session_summary(mut brief,board)
+    assert brief.results.len() == 5 && brief.results[1].kind == "conflict" && brief.results[4].kind == "handoff"
+}
+
+test "MCP coordination tools stay gated behind explicit write authorization while read modes work" {
+    let ro = Client { phase:2,workspace:true,records:true,submissions:false }
+    let list_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"
+    let ro_list = receive(mut ro,list_req).direct
+    assert ro_list.contains("facts") && ro_list.contains("sessions")
+    assert !ro_list.contains("marrow_session_v1") && !ro_list.contains("marrow_observe_v1")
+    let facts_call = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"marrow_workspace_v1\",\"arguments\":{\"mode\":\"facts\",\"query\":\"test-run\"}}}"
+    assert receive(mut ro,facts_call).mode == "facts"
+    let sess_write = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"marrow_session_v1\",\"arguments\":{\"action\":\"checkin\",\"session_id\":\"agy-1\",\"harness\":\"antigravity\",\"goal\":\"Verify\"}}}"
+    assert receive(mut ro,sess_write).direct.contains("Unknown tool")
+    ro.submissions = true
+    let rw_list = receive(mut ro,list_req).direct
+    assert rw_list.contains("marrow_session_v1") && rw_list.contains("marrow_observe_v1")
+    assert receive(mut ro,sess_write).mode == "session-write"
+    let obs_write = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"marrow_observe_v1\",\"arguments\":{\"status\":\"passed\",\"exit_code\":0,\"command\":\"blood test\"}}}"
+    assert receive(mut ro,obs_write).mode == "observe-write"
+}
+
+test "read-only profile permits facts and sessions while denying check-in and test recording" {
+    let p = ProjectProfile { schema:1,source:"C:/Dev/one",id:"one",store:"C:/temp/Marrow/stores/test.marrow-index",bytes:64000,notesRoot:"",journal:"",pin:"" }
+    assert profile_request(p,["connect","f","sha","facts"])?[5] == "facts"
+    assert profile_request(p,["connect","f","sha","sessions"])?[5] == "sessions"
+    for blocked in ["checkin","checkout","record-test","reverse"] {
+        let denied: Option<Vec<str>> = try profile_request(p,["connect","f","sha",blocked.clone()])
+        assert denied.is_none()
+    }
+}

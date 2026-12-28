@@ -1,0 +1,39 @@
+namespace marrow
+
+test "slugify normalizes repository folder names cleanly" {
+    assert slugify_name("My Cool App!") == "my-cool-app"
+    assert slugify_name("BigBell_Engine.v2") == "bigbell-engine-v2"
+    assert slugify_name("   ///   ") == "project"
+}
+
+test "marrow home resolves cross-platform env variables with safe marrow subfolder" {
+    assert resolve_marrow_home(.Some("D:/Tools/Custom"),.None,.None,.None) == .Some("D:/Tools/Custom/marrow")
+    assert resolve_marrow_home(.Some("/tmp/marrow-ci"),.None,.None,.None) == .Some("/tmp/marrow-ci")
+    assert resolve_marrow_home(.None,.Some("C:/Users/Dev/AppData/Local"),.None,.None) == .Some("C:/Users/Dev/AppData/Local/Marrow")
+    assert resolve_marrow_home(.None,.None,.Some("/home/dev/.local/share"),.Some("/home/dev")) == .Some("/home/dev/.local/share/marrow")
+    assert resolve_marrow_home(.None,.None,.None,.Some("/Users/dev")) == .Some("/Users/dev/.marrow")
+    assert resolve_marrow_home(.None,.None,.None,.None).is_none()
+}
+
+test "project registry matches exact IDs, exact roots, and nested subdirectories" {
+    let p1 = RegisteredProject { id:"api",slug:"api-12345678",source:"/home/dev/work/api",
+        store:"/home/dev/.marrow/stores/api-12345678.marrow-index",records:"/home/dev/.marrow/stores/api-12345678.marrow-notes",
+        profile:"/home/dev/.marrow/profiles/api-12345678.marrow-profile",profile_sha256:"",anchor:"" }
+    let p2 = RegisteredProject { id:"web",slug:"web-abcdef12",source:"D:/Code/WebApp",
+        store:"D:/Marrow/stores/web-abcdef12.marrow-index",records:"D:/Marrow/stores/web-abcdef12.marrow-notes",
+        profile:"D:/Marrow/profiles/web-abcdef12.marrow-profile",profile_sha256:"",anchor:"" }
+    let reg = ProjectRegistry { projects:[move p1,move p2] }
+    assert match_registered(reg,"","/home/dev/work/api/src/routes") is .Some(m1) && m1.id == "api"
+    assert match_registered(reg,"","D:/Code/WebApp/components") is .Some(m2) && m2.id == "web"
+    assert match_registered(reg,"web","/home/dev/work/api") is .Some(m3) && m3.id == "web"
+    assert match_registered(reg,"","/home/dev/work/unrelated").is_none()
+}
+
+test "strip_project_flag extracts --project and -p without corrupting command arguments" {
+    let hint = ""
+    let a = strip_project_flag(["pack","fix auth","-p","/home/dev/api"],mut hint)?
+    assert hint == "/home/dev/api" && a.len() == 2 && a[0] == "pack" && a[1] == "fix auth"
+    let hint2 = ""
+    let b = strip_project_flag(["--project","demo","mcp-agent","codex"],mut hint2)?
+    assert hint2 == "demo" && b.len() == 2 && b[0] == "mcp-agent" && b[1] == "codex"
+}

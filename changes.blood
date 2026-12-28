@@ -1,0 +1,56 @@
+namespace marrow
+
+// A cause identifies a broken evidence link. No source body or stale instruction.
+@derive(std.Json)
+pub struct EvidenceChange {
+    pub cause: str
+    pub reason: str
+    pub file: str = ""
+    pub line: u64 = 0
+    pub before: str = ""
+    pub after: str = ""
+    pub replacement: str = ""
+}
+
+priv fn inspect_citation(entry: str, ref: Citation, files: Map<str,Fingerprint>) -> Option<EvidenceChange> {
+    let d = EvidenceChange { cause:entry.clone(), file:ref.file.clone(), line:ref.line,
+        before:ref.sha256.clone(), reason:"unavailable" }
+    if files.get_view(ref.file) is .Some(now) {
+        if now.current == ref.sha256 && now.lines >= ref.line { return .None }
+        d.reason = if now.current == ref.sha256 { "missing line" } else { "changed" }
+        d.after = now.current.clone()
+    }
+    .Some(move d)
+}
+
+priv fn review_title(d: EvidenceChange, kind: str, id: str) -> str {
+    if d.cause != id {
+        if kind == "next" || kind == "plan" { return "Revisit the next step" }
+        return "Supporting evidence changed"
+    }
+    if d.reason == "unavailable" { return "Source unavailable" }
+    if d.reason == "missing line" { return "Source line missing" }
+    let pieces = d.file.split("/")
+    "${pieces[pieces.len()-1]} changed"
+}
+
+pub fn guidance(d: EvidenceChange) -> str {
+    if d.reason == "superseded" {
+        return "Read ${d.replacement}, which replaced ${d.cause}. Recheck the work that depended on it."
+    }
+    let location = "${d.file}#L${d.line}"
+    if d.reason == "unavailable" {
+        return "Check the location and access for $location. Verify ${d.cause} again before continuing."
+    }
+    if d.reason == "missing line" {
+        return "Locate the original evidence for ${d.cause}. The cited line is missing at $location."
+    }
+    "Compare $location with the cited version. Recheck “${d.cause}” before continuing."
+}
+
+pub fn version_pair(d: EvidenceChange) -> str {
+    if d.reason == "superseded" { return "${d.cause}  →  ${d.replacement}" }
+    let prior = d.before[0..10]
+    if d.after.is_empty() { return "$prior  →  unavailable" }
+    "$prior  →  ${d.after[0..10]}"
+}

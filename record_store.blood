@@ -1,0 +1,211 @@
+namespace marrow
+
+priv fn parse_draft(raw: str) -> Draft fails { Problem, std.json.Bad } {
+    let obj = std.json.Value.parse(raw)?
+    if !obj.is_object() || obj.len() != 9 { fail Problem.BadRecord }
+    let d = std.json.decode<Draft>(raw)?
+    if !identifier(d.base,64) || d.cites.is_empty() { fail Problem.BadRecord }
+    d
+}
+
+@derive(std.Json)
+pub struct Inbox {
+    pub schema: u64 = 1
+    pub project: str
+    pub base: str
+    pub head: str
+    pub interrupted: u64
+    pub items: Vec<Proposal> = []
+    pub trust: str = "Drafts are untrusted. A matching citation does not verify a claim. Review separately."
+}
+
+priv fn has_notes(p: LocalProject) -> bool {
+    p.journal != "" || p.records != ""
+}
+
+priv fn empty_book(j: Journal, mode: str) -> Answer fails { Problem } {
+    if !one_of(mode,["resume","history","review","rules"]) { fail Problem.NoMatch }
+    Answer { project:j.project.clone(),revision:j.revision.clone(),trust:"No accepted entries. Check the proposal inbox separately.",results:[],omitted:[] }
+}
+
+priv fn distinct_roots(a: str, b: str) -> bool {
+    let x = canonical_name(a)
+    let y = canonical_name(b)
+    x != y && !x.starts_with("$y/") && !y.starts_with("$x/")
+}
+
+priv fn record_prefix(p: LocalProject) -> str fails { Problem } {
+    let .Some(s) = p.workspace else { fail Problem.InvalidLink }
+    let path = normalize_slashes(p.records)
+    if p.allowance == 0 || !separate_scope(s) || !marrow_store_path(path,".marrow-notes") ||
+        !distinct_roots(path,s.store) || !distinct_roots(path,p.root) || !scan_root_valid(p.root) { fail Problem.InvalidLink }
+    if s.source == p.root { return "" }
+    if p.journal == "" || !s.source.starts_with("${p.root}/") { fail Problem.InvalidLink }
+    "${s.source[p.root.len()+1..s.source.len()]}/"
+}
+
+priv fn record_folder(p: LocalProject) -> u64 needs { Folder } fails { Problem } {
+    let _ = record_prefix(p)?
+    let id: [u64;2] = [0,0]
+    let token = Folder.pin(p.records,mut id)
+    if token == 0 { fail Problem.Incomplete }
+    token
+}
+
+priv fn restore_records(p: LocalProject) -> RecordBook
+    needs { Folder, FileReader, std.sys.Fs } fails { Problem, std.Malformed, std.json.Bad } {
+    let .Some(s) = p.workspace else { fail Problem.InvalidLink }
+    let prefix = record_prefix(p)?
+    let root = root_token(s.source)?
+    let initial = if p.journal == "" {
+        Journal { schema:1,project:s.project.clone(),revision:"No accepted entries",entries:[],library:[] }
+    } else { read_seed(p)? }
+    if initial.project != s.project { fail Problem.InvalidLink }
+    if p.journal != "" { let _ = timeline(initial)? }
+    let key: Vec<str> = ["Marrow records v1",s.project.clone(),root.clone(),root_token(p.root)?,prefix.clone(),p.pin.clone()]
+    let book = open_book(initial,root,prefix,digest_bytes(std.json.encode(key))?)
+    let trusted = p.anchor == "" || p.anchor == book.origin
+    let list = parts_in(p.records)?
+    book.interrupted = list.pending
+    let left = p.allowance
+    for i in 0..list.ordered.len() {
+        let .Some(name) = list.ordered.lookup(i+1) else { fail Problem.InvalidLink }
+        let body = read_part(p.records,name,left)?
+        if body.len() == 0 || body.len() > left { fail Problem.Incomplete }
+        left -= body.len()
+        let event = std.json.decode<RecordEvent>(body)?
+        apply_event(mut book,event,name.split("-")[1].split(".")[0])?
+        if book.head == p.anchor { trusted = true }
+    }
+    if !trusted || root_token(s.source)? != root { fail Problem.InvalidLink }
+    book
+}
+
+priv fn read_records(p: LocalProject) -> RecordBook
+    needs { Folder, FileReader, std.sys.Fs } fails { Problem, std.Malformed, std.json.Bad } {
+    let dir = record_folder(p)?
+    defer unpin_directory(dir)
+    restore_records(p)?
+}
+
+priv fn read_grant(p: LocalProject) -> Journal
+    needs { Folder, FileReader, std.sys.Fs } fails { Problem, std.Malformed, std.json.Bad } {
+    if p.records == "" { return read_seed(p)? }
+    read_records(p)?.notes.clone()
+}
+
+// Check the exact lines, digests and inherited reviews now. Historical
+// records are still readable when that evidence changes later.
+priv fn reviewable(p: LocalProject, book: RecordBook, proposed: Proposal) -> bool needs { FileReader } fails { Problem } {
+    let j = proposed_journal(book,proposed)?
+    let graph = timeline(j)?
+    let live: Map<str,Fingerprint> = Map.new()
+    let _ = scan_evidence(p.root,graph,mut live,true,Set.new())
+    let result = recall(j,graph,live,"evidence",proposed.draft.id)?
+    result.results.len() == 1 && result.results[0].status == "recorded"
+}
+
+priv fn inbox(p: LocalProject, history: bool) -> Inbox
+    needs { Folder, FileReader, std.sys.Fs } fails { Problem, std.Malformed, std.json.Bad } {
+    let book = read_records(p)?
+    let info = Inbox { project:book.notes.project.clone(),base:book.base.clone(),head:book.head.clone(),interrupted:book.interrupted }
+    for row in book.pending {
+        if !history && row.status != "pending" { continue }
+        let item = row.clone()
+        if item.status == "pending" {
+            if item.draft.base != book.base { item.status = "stale-base" }
+            else if !reviewable(p,book,item)? { item.status = "check-evidence" }
+        }
+        info.items.push(move item)
+    }
+    info
+}
+
+priv fn lookup_receipt(p: LocalProject, query: str) -> ReceiptList
+    needs { Folder, FileReader, std.sys.Fs } fails { Problem, std.Malformed, std.json.Bad } {
+    let book = read_records(p)?
+    receipt_list(book,query)?
+}
+
+@derive(std.Json)
+pub struct ReversalPreview {
+    pub schema: u64 = 1
+    pub project: str
+    pub target: str
+    pub restores_from: str
+    pub current_title: str
+    pub restored_title: str
+    pub restored_text: str
+    pub base: str
+    pub reviewable: bool
+    pub stale_citations: Vec<str> = []
+    pub draft: Draft
+    pub trust: str
+}
+
+priv fn preview_reversal(p: LocalProject, target: str, reason: str) -> ReversalPreview
+    needs { Folder, FileReader, std.sys.Fs } fails { Problem, std.Malformed, std.json.Bad } {
+    let book = read_records(p)?
+    let links = timeline(book.notes)?
+    let .Some(idx) = links.ids.lookup(target) else { fail Problem.NoMatch }
+    let current = book.notes.entries[idx]
+    let draft = reversal_draft(book,target,if reason.trim().is_empty() { "Preview reversal" } else { reason })?
+    let check_prop = Proposal { ref:book.head.clone(),status:"pending",author:"preview",created:1,draft:draft.clone() }
+    let j = proposed_journal(book,check_prop)?
+    let graph = timeline(j)?
+    let live: Map<str,Fingerprint> = Map.new()
+    let _ = scan_evidence(p.root,graph,mut live,true,Set.new())
+    let result = recall(j,graph,live,"evidence",draft.id)?
+    let ok = result.results.len() == 1 && result.results[0].status == "recorded"
+    let stale: Vec<str> = []
+    if result.results.len() == 1 { stale = result.results[0].issues.clone() }
+    let note = if ok {
+        "All restored citations match current disk files. Reversal appends a new superseding record without erasing history."
+    } else {
+        "One or more restored citations no longer match disk files. Review stale citations before publishing a reversal."
+    }
+    ReversalPreview { project:book.notes.project.clone(),target:current.id.clone(),restores_from:current.replaces.clone(),
+        current_title:current.title.clone(),restored_title:draft.title.clone(),restored_text:draft.text.clone(),
+        base:book.base.clone(),reviewable:ok,stale_citations:move stale,draft:move draft,trust:move note }
+}
+
+@derive(std.Json)
+pub struct RecordReceipt {
+    pub project: str
+    pub action: str
+    pub receipt: str
+    pub base: str
+    pub bytes: u64
+}
+
+priv fn publish_record(p: LocalProject, change: RecordAction) -> RecordReceipt
+    needs { Folder, FileReader, std.sys.Fs, IndexDisk } fails { Problem, std.Malformed, std.json.Bad } {
+    let .Some(s) = p.workspace else { fail Problem.InvalidLink }
+    let dir = record_folder(p)?
+    defer unpin_directory(dir)
+    let writer = IndexDisk.own(dir)
+    if writer == 0 { fail Problem.Duplicate }
+    defer IndexDisk.leave(writer)
+    let book = restore_records(p)?
+    let actual = change.clone()
+    if actual.action == "reverse" {
+        let rev = reversal_draft(book,actual.target,actual.reason)?
+        actual.draft = .Some(move rev)
+    }
+    let e = next_event(book,actual,IndexDisk.clock())
+    let body = std.json.encode(e)
+    if body.len() > p.allowance { fail Problem.Incomplete }
+    let hash = digest_bytes(body)?
+    if e.action == "propose" || e.action == "reverse" {
+        let .Some(draft) = e.proposal else { fail Problem.BadRecord }
+        let pending = Proposal { ref:hash.clone(),status:"pending",author:e.actor.clone(),created:e.at,draft:draft.clone() }
+        if !reviewable(p,book,pending)? { fail Problem.Incomplete }
+    } else if e.action == "accept" {
+        let .Some(i) = book.proposals.lookup(e.target) else { fail Problem.InvalidLink }
+        if !reviewable(p,book,book.pending[i])? { fail Problem.Incomplete }
+    }
+    apply_event(mut book,e,hash)?
+    if root_token(s.source)? != book.root { fail Problem.InvalidLink }
+    if IndexDisk.publish(dir,writer,e.number,body,hash,p.allowance,6000000000,0) != 1 { fail Problem.Incomplete }
+    RecordReceipt { project:s.project.clone(),action:e.action.clone(),receipt:hash.clone(),base:book.base.clone(),bytes:body.len() }
+}

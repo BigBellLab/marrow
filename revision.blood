@@ -1,0 +1,100 @@
+namespace marrow
+
+// Immutable metadata revisions. The authored journal is a different grant and
+// never goes through this derived-index writer.
+@derive(std.Json)
+pub struct Layer {
+    pub schema: u64
+    pub project: str
+    pub root: str
+    pub number: u64
+    pub parent: str
+    pub observed: u64
+    pub withheld: u64
+    pub folders: u64
+    pub repositories: Vec<str>
+    pub put: Vec<Node>
+    pub drop: Vec<str>
+}
+
+pub struct ReadIndex {
+    pub number: u64 = 0
+    pub head: str = ""
+    pub observed: u64 = 0
+    pub tree: Tree
+    pub delta: TreeDelta
+}
+
+pub fn empty_index(project: str, root: str) -> ReadIndex {
+    ReadIndex { tree: Tree { schema:1,project:project.clone(),root:root.clone(),paths:[],repositories:[] },
+        delta:TreeDelta { project:project.clone(),changes:[] } }
+}
+
+priv fn node_equal(a: Node,b: Node) -> bool {
+    a.path == b.path && a.state == b.state && a.size == b.size && a.identity == b.identity &&
+        a.digest == b.digest && a.lines == b.lines
+}
+
+pub fn make_layer(base: ReadIndex, next: Tree, stamp: u64) -> Layer fails { Problem } {
+    if base.tree.project != next.project || base.tree.root != next.root { fail Problem.BadHeader }
+    let before = tree_index(base.tree)?
+    let after = tree_index(next)?
+    let tx = Layer { schema:1,project:next.project.clone(),root:next.root.clone(),number:base.number+1,
+        parent:base.head.clone(),observed:stamp,withheld:next.withheld,folders:next.folders,
+        repositories:next.repositories.clone(),put:[],drop:[] }
+    for row in next.paths {
+        if before.names.lookup(row.path) is .Some(i) {
+            if node_equal(base.tree.paths[i],row) { continue }
+        }
+        tx.put.push(row.clone())
+    }
+    for row in base.tree.paths {
+        if !after.names.contains(row.path) { tx.drop.push(row.path.clone()) }
+    }
+    tx
+}
+
+pub fn needs_commit(tx: Layer, base: ReadIndex) -> bool {
+    if base.number == 0 || !tx.put.is_empty() || !tx.drop.is_empty() ||
+        tx.folders != base.tree.folders || tx.withheld != base.tree.withheld ||
+        tx.repositories.len() != base.tree.repositories.len() { return true }
+    for i in 0..tx.repositories.len() {
+        if tx.repositories[i] != base.tree.repositories[i] { return true }
+    }
+    false
+}
+
+pub fn advance(base: ReadIndex, tx: Layer, head: str) -> ReadIndex fails { Problem } {
+    if tx.schema != 1 || tx.root != base.tree.root || tx.project != base.tree.project ||
+        tx.number != base.number+1 || tx.parent != base.head || !identifier(head,64) ||
+        !needs_commit(tx,base) { fail Problem.BadHeader }
+    for marker in tx.repositories {
+        if marker != "." && !discoverable(marker) { fail Problem.BadRecord }
+    }
+    let by_name = tree_index(base.tree)?
+    let removed: Set<str> = Set.new()
+    for path in tx.drop {
+        if !by_name.names.contains(path) || removed.contains(path) { fail Problem.BadRecord }
+        removed.insert(path.clone())
+    }
+    let inserted: Map<str,u64> = Map.new()
+    for i in 0..tx.put.len() {
+        let name = tx.put[i].path
+        if removed.contains(name) || inserted.contains(name) { fail Problem.Duplicate }
+        inserted.insert(name.clone(),i)
+    }
+    let next = Tree { schema:1,project:tx.project.clone(),root:tx.root.clone(),paths:[],
+        folders:tx.folders,withheld:tx.withheld,repositories:tx.repositories.clone() }
+    for row in base.tree.paths {
+        if removed.contains(row.path) { continue }
+        if inserted.lookup(row.path) is .Some(i) {
+            if node_equal(row,tx.put[i]) { fail Problem.BadRecord }
+            next.paths.push(tx.put[i].clone())
+        } else { next.paths.push(row.clone()) }
+    }
+    for row in tx.put {
+        if !by_name.names.contains(row.path) { next.paths.push(row.clone()) }
+    }
+    let diff = difference(base.tree,next)?
+    ReadIndex { number:tx.number,head:head.clone(),observed:tx.observed,tree:move next,delta:move diff }
+}

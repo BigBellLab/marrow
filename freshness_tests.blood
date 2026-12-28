@@ -1,0 +1,60 @@
+namespace marrow
+
+priv fn inspect_change(old: Observed, fresh: Tree, stamp: str) -> Observed fails { Problem } {
+    read_layer(old,make_layer(old.index,fresh,0)?,stamp)?
+}
+
+priv fn saved_files(t: Tree) -> Observed fails { Problem } {
+    let empty = empty_index(t.project,t.root)
+    Observed { index:advance(empty,make_layer(empty,t,123)?,t.paths[0].digest)? }
+}
+
+test "a read on revision one can see an offline edit without inventing revision two" {
+    let t = edited_pair()
+    let saved = saved_files(t)?
+    let now = t.clone()
+    now.paths[0].digest = t.paths[1].digest.clone()
+    let view = inspect_change(saved,now,t.paths[1].digest)?
+    let first = handoff_record(view,.None)?
+    assert first.revision.contains("Live") && first.revision.contains(saved.index.head)
+    assert first.revision.contains(t.paths[1].digest)
+    assert first.results.len() == 2 && first.results[1].id == "main.blood"
+    assert first.results[1].status == "edited" && first.results[1].byline.contains("Live")
+    assert first.results[1].locators[1].contains(t.paths[0].digest)
+    assert !first.trust.contains("Last committed") && !first.trust.contains("latest saved update only")
+    assert view.appended == 0 && view.index.number == 1
+    assert saved.index.tree.paths[0].digest == t.paths[0].digest
+    assert handoff_record(saved,.None)?.results.len() == 1
+}
+
+test "a clean read preserves saved history and a live disappearance remains a scope change" {
+    let t = edited_pair()
+    let saved = saved_files(t)?
+    let same = inspect_change(saved,t,"")?
+    let a = handoff_record(same,.None)?
+    assert a.trust.contains("match") && !a.revision.contains("Live") && a.results.len() == 1
+    let partial = t.clone()
+    partial.paths[1] = Node { path:"other.ts",state:"unavailable" }
+    let missing = inspect_change(saved,partial,t.paths[1].digest)?
+    let report = handoff_record(missing,.None)?
+    assert report.results[0].status == "partial" && report.results[1].status == "unavailable"
+    let gone = inspect_change(saved,sample_tree(),t.paths[1].digest)?
+    let lost = workspace_record(gone,"changes","main")?
+    assert lost.results.len() == 1 && lost.results[0].status == "left-scope"
+    assert workspace_record(gone,"files","")?.results.is_empty()
+}
+
+test "read-only observation rejects unrelated trees and missing fingerprints" {
+    let t = edited_pair()
+    let saved = saved_files(t)?
+    let bad = t.clone()
+    bad.project = "unrelated"
+    let a: Option<Observed> = try inspect_change(saved,bad,t.paths[1].digest)
+    assert a.is_none()
+    bad = t.clone()
+    bad.root = "another"
+    let b: Option<Observed> = try inspect_change(saved,bad,t.paths[1].digest)
+    assert b.is_none()
+    let c: Option<Observed> = try inspect_change(saved,sample_tree(),"")
+    assert c.is_none()
+}

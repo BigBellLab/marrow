@@ -1,0 +1,108 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  BLOOD_VERSION: "0.0.25"
+
+jobs:
+  check-and-test:
+    name: Build & Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            host: linux-x86_64
+            ext: ""
+          - os: macos-15
+            host: macos-arm64
+            ext: ""
+          - os: windows-latest
+            host: windows-x86_64
+            ext: ".exe"
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install OpenSSL headers (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev clang
+
+      - name: Install BLOOD toolchain (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/blood-install.sh
+          BLOOD_VERSION="${BLOOD_VERSION}" sh /tmp/blood-install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Install BLOOD toolchain (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Invoke-WebRequest -UseBasicParsing https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1 -OutFile "$env:TEMP\blood-install.ps1"
+          & "$env:TEMP\blood-install.ps1"
+          "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Verify BLOOD version
+        run: blood --version
+
+      - name: Check, lint, and run VM test suite
+        run: |
+          blood check --no-color
+          blood lint --no-color
+          blood test --engine vm --no-color
+
+      - name: Build native release binaries
+        shell: bash
+        if: runner.os != 'Windows'
+        run: |
+          mkdir -p dist
+          blood build marrow.cli.main --release -o "dist/marrow"
+          blood build marrow_consumer.main --release -o "dist/marrow-consumer"
+          ./dist/marrow --version
+          ./dist/marrow --help > /dev/null
+
+      - name: Build native release binaries (Windows)
+        shell: pwsh
+        if: runner.os == 'Windows'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          blood build marrow.cli.main --release -o dist\marrow.exe
+          blood build marrow_consumer.main --release -o dist\marrow-consumer.exe
+          .\dist\marrow.exe --version
+
+      - name: End-to-end init + brief + owner-check + pack smoke test (Unix)
+        shell: bash
+        if: runner.os != 'Windows'
+        run: |
+          set -euo pipefail
+          export MARROW_HOME="$(mktemp -d)/marrow-ci"
+          ./dist/marrow init
+          ./dist/marrow brief | grep -q '"project":"marrow"'
+          ./dist/marrow owner-check new_owners.blood | grep -q '"duplicate-warning"'
+          ./dist/marrow pack "fix record reversal" | grep -q '"savings_percent"'
+
+      - name: End-to-end init + brief + owner-check + pack smoke test (Windows)
+        shell: pwsh
+        if: runner.os == 'Windows'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:MARROW_HOME = Join-Path $env:RUNNER_TEMP "marrow-ci"
+          .\dist\marrow.exe init | Out-Null
+          $brief = .\dist\marrow.exe brief
+          if ($brief -notmatch '"project":"marrow"') { throw "brief failed" }
+          $chk = .\dist\marrow.exe owner-check new_owners.blood
+          if ($chk -notmatch 'duplicate-warning') { throw "owner-check failed" }
+          $pack = .\dist\marrow.exe pack "fix record reversal"
+          if ($pack -notmatch 'savings_percent') { throw "pack failed" }

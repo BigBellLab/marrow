@@ -1,0 +1,25 @@
+Package {
+    name: "marrow"
+    version: "0.1.0"
+    entry: "marrow.cli.main"
+    windows: Windows {
+        product: "Marrow"
+        description: "Local-first BLOOD workspace intelligence, memory, multi-harness coordination and verification engine"
+        company: "Big Bell Lab"
+        copyright: "Copyright (c) 2026 Big Bell Lab"
+    }
+    ffi: Ffi {
+        symbols: ["mrw_*"]
+        windows: Link {
+            c_sources: ["native/window_win.c", "native/read_win.c"]
+            libs: ["user32", "gdi32", "dwmapi", "bcrypt"]
+        }
+        macos: Link {
+            c_sources: ["native/window_stub.c", "native/read_posix.c"]
+        }
+        linux: Link {
+            c_sources: ["native/window_stub.c", "native/read_posix.c"]
+            libs: ["crypto"]
+        }
+    }
+}

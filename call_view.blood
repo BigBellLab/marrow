@@ -1,0 +1,101 @@
+namespace marrow
+
+pub fn code_mode(mode: str) -> bool {
+    one_of(mode,["symbols","calls","callers","references","trace","tests"])
+}
+
+priv fn as_finding(g: CodeGraph, n: u64, trail: Map<u64,CallLink>, inverse: bool) -> Finding {
+    let d = g.spots[n]
+    let refs: Vec<str> = ["${d.file}#L${d.line}"]
+    for loc in d.matches { refs.push("C candidate   $loc") }
+    let step = n
+    while trail.lookup(step) is .Some(edge) {
+        let src = g.spots[edge.from]
+        let target = g.spots[edge.to]
+        let how = if edge.called { "calls" } else { "references" }
+        refs.push("${src.file}#L${edge.line}   ${src.label} $how ${target.label}")
+        step = if inverse { edge.to } else { edge.from }
+    }
+    let in_count = 0u64
+    let out_count = 0u64
+    for edge in d.incoming {
+        let prior = g.spots[edge.from]
+        if edge.called { in_count += 1 }
+        let label = if edge.called { "Called by" } else { "Used by" }
+        refs.push("$label   ${prior.label}   ${prior.file}#L${edge.line}")
+    }
+    for edge in d.outgoing {
+        let next = g.spots[edge.to]
+        if edge.called { out_count += 1 }
+        let label = if edge.called { "Calls" } else { "Uses" }
+        refs.push("L${edge.line}   $label   ${next.label}   ${next.file}#L${next.line}")
+    }
+    refs.push("SHA-256   ${d.digest}")
+    let body = "$in_count incoming and $out_count outgoing call sites."
+    if d.symbol != "" { body.push(" Native binding   ${d.symbol}. Matching C definitions   ${d.matches.len()}. Linkage unverified.") }
+    if d.possible > 0 { body.push(" ${d.possible} calls unresolved.") }
+    let state = if d.possible > 0 || !g.partial.is_empty() { "partial" } else { "source" }
+    Finding { title:d.label.clone(),id:"${d.file}::${d.label}",kind:d.kind.clone(),topic:"Code",status:state.clone(),
+        summary:move body,byline:"${d.file}   /   line ${d.line}",locators:move refs,depends:[],replaces:"",issues:[] }
+}
+
+pub struct CodeContext {
+    pub project: str
+    pub revision: str
+}
+
+pub fn code_answer(g: CodeGraph, mode: str, query: str, context: CodeContext) -> Answer fails { Problem } {
+    if !code_mode(mode) || (query.trim() == "" && mode != "symbols") { fail Problem.UnknownCommand }
+    let q = query.trim()
+    let statement = "Source hints only. ${g.analyzed} files parsed. ${g.skipped} outside language support. ${g.partial.len()} incomplete. No runtime guarantee."
+    let answer = Answer { project:context.project.clone(),revision:context.revision.clone(),results:[],omitted:g.partial.clone(),trust:move statement }
+    let inverse = one_of(mode,["callers","references","tests"])
+    let recurse = mode == "trace" || mode == "tests"
+    let seeds: Vec<u64> = []
+    let visited: Set<u64> = Set.new()
+    let path: Map<u64,CallLink> = Map.new()
+    for i in 0..g.spots.len() {
+        let node = g.spots[i]
+        let qualified = "${node.file}::${node.label}"
+        let found = if mode == "symbols" { q == "" || std.text.lower(qualified).contains(std.text.lower(q)) }
+            else { qualified == q || node.label == q || (node.symbol != "" && node.symbol == q) }
+        if !found { continue }
+        seeds.push(i)
+        if mode == "symbols" { answer.results.push(as_finding(g,i,path,inverse)) }
+    }
+    if mode == "symbols" { return answer }
+    if seeds.is_empty() { fail Problem.NoMatch }
+    if seeds.len() != 1 {
+        answer.trust.push(" More than one definition. Select an exact file::name to traverse.")
+        for id in seeds {
+            let row = as_finding(g,id,path,inverse)
+            row.status = "ambiguous"
+            answer.results.push(move row)
+        }
+        return answer
+    }
+    let root = seeds[0]
+    visited.insert(root)
+    if mode == "trace" { answer.results.push(as_finding(g,root,path,inverse)) }
+    let i = 0u64
+    while i < seeds.len() {
+        let current = seeds[i]
+        let links = if inverse { g.spots[current].incoming.clone() } else { g.spots[current].outgoing.clone() }
+        for e in links {
+            if !e.called && mode != "references" { continue }
+            let other = if inverse { e.from } else { e.to }
+            if visited.contains(other) { continue }
+            visited.insert(other)
+            path.insert(other,e)
+            if recurse { seeds.push(other) }
+            let file = g.spots[other].file
+            if mode != "tests" || g.spots[other].kind == "test" || file.ends_with(".test.ts") ||
+                file.ends_with(".spec.ts") || file.ends_with(".test.tsx") || file.ends_with("_test.py") ||
+                file.starts_with("test_") || file.contains("/test_") || file.ends_with("_tests.rs") {
+                answer.results.push(as_finding(g,other,path,inverse))
+            }
+        }
+        i += 1
+    }
+    answer
+}

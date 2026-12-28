@@ -1,0 +1,70 @@
+namespace marrow
+
+priv fn sample_tree() -> Tree {
+    Tree { schema:1, project:"sample", root:"12-2", paths:[], repositories:[] }
+}
+
+priv fn sample_file(name: str, revision: str) -> Node {
+    Node { path:name.clone(), state:"source", size:4, identity:"9-17", digest:revision.clone() }
+}
+
+test "a moved file needs a unique identity plus equal bytes" {
+    let original = sample_tree()
+    let edited = sample_tree()
+    let a = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let b = "1123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    original.paths.push(sample_file("alpha.ts",a))
+    edited.paths.push(sample_file("beta.ts",a))
+    let diff = difference(original,edited)?
+    assert diff.changes.len() == 1
+    assert diff.changes[0].from == "alpha.ts" && diff.changes[0].status == "moved"
+    edited.paths[0].digest = move b
+    assert difference(original,edited)?.changes.len() == 2
+    edited.paths[0].path = "alpha.ts"
+    assert difference(original,edited)?.changes[0].status == "edited"
+    assert difference(original,original)?.changes.is_empty()
+}
+
+test "do not call an unreadable subtree deleted or mix two projects" {
+    let original = sample_tree()
+    let next = sample_tree()
+    original.paths.push(sample_file("src/lib.blood","0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"))
+    next.paths.push(Node { path:"src",state:"unavailable" })
+    let diff = difference(original,next)?
+    assert diff.changes[0].status == "unavailable"
+    for item in diff.changes { assert item.status != "removed" }
+    next.root = "12-3"
+    let rejected: Option<TreeDelta> = try difference(original,next)
+    assert rejected.is_none()
+}
+
+test "discovery keeps generated inputs and private paths out of source analysis" {
+    for p in [".env.local","notes/.ssh","credentials.json","src/id_rsa","Auth.JSON","a/../b","test.key","private.p12","tokens.json"] {
+        assert !discoverable(p)
+    }
+    assert generated("node_modules") && generated("target") && !generated("src")
+    assert source_text("lib.blood") && source_text("readme.MD") && !source_text("archive.zip")
+}
+
+test "source scopes exclude drive roots, private profiles and system directories" {
+    assert scan_root_valid("C:/Users/Developer/Documents/Project")
+    for p in ["C:/","C:/Users/Developer","//not-local/dir","C:/Windows/test","C:/Users/me/.codex","C:/src/../app","C:/src/node_modules/lib"] {
+        assert !scan_root_valid(p)
+    }
+}
+
+test "one private entry must not hide an unrelated removal or make a quiet reference look changed" {
+    let before = sample_tree()
+    let after = sample_tree()
+    before.withheld = 1
+    after.withheld = 1
+    let media = Node { path:"film.mp4",state:"reference",identity:"31-107",size:6100000000 }
+    before.paths.push(media.clone())
+    after.paths.push(move media)
+    before.paths.push(sample_file("missing.blood","0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"))
+    let diff = difference(before,after)?
+    assert diff.changes.len() == 1 && diff.changes[0].status == "left-scope"
+    assert diff.uncertain == 1
+    let quiet = difference(after,after)?
+    assert quiet.changes.is_empty() && quiet.uncertain == 1 && quiet.unchanged == 0
+}

@@ -1,0 +1,482 @@
+namespace marrow
+
+// Context-Diet Task Brief Packs (Named Omissions + Measured Token Receipts)
+// and Auto-Distilled Scoped Project Rules with automatic supersession retirement.
+
+@derive(std.Json)
+pub struct DietTelemetry {
+    pub schema: u64 = 1
+    pub project: str
+    pub root: str
+    pub number: u64
+    pub parent: str
+    pub task: str
+    pub fetched: Vec<str> = []
+    pub used: Vec<str> = []
+    pub at: u64
+}
+
+@derive(std.Json)
+pub struct PackFile {
+    pub path: str
+    pub role: str
+    pub score: u64
+    pub bytes: u64
+    pub est_tokens: u64
+    pub symbols: Vec<str> = []
+    pub reason: str
+}
+
+@derive(std.Json)
+pub struct OmittedGroup {
+    pub area: str
+    pub file_count: u64
+    pub bytes: u64
+    pub est_tokens: u64
+    pub retrieve_via: str
+}
+
+@derive(std.Json)
+pub struct DietReceipt {
+    pub full_workspace_bytes: u64
+    pub full_workspace_est_tokens: u64
+    pub pack_bytes: u64
+    pub pack_est_tokens: u64
+    pub saved_est_tokens: u64
+    pub savings_percent: u64
+    pub files_included: u64
+    pub files_omitted: u64
+    pub tests_linked: u64
+    pub decisions_included: u64
+    pub historical_precision_pct: u64
+}
+
+@derive(std.Json)
+pub struct TaskBriefPack {
+    pub schema: u64 = 1
+    pub project: str
+    pub task: str
+    pub included: Vec<PackFile> = []
+    pub linked_tests: Vec<str> = []
+    pub active_decisions: Vec<str> = []
+    pub omissions: Vec<OmittedGroup> = []
+    pub receipt: DietReceipt
+    pub trust: str = "Whole-file semantic selection with Named Omission Manifest. Never truncates lines mid-section; fetch omitted areas explicitly via the listed commands."
+}
+
+@derive(std.Json)
+pub struct RuleProposal {
+    pub id: str
+    pub scope: str
+    pub trigger_count: u64
+    pub status: str
+    pub title: str
+    pub rule_text: str
+    pub source_ids: Vec<str> = []
+    pub evidence: Vec<str> = []
+    pub retirement_reason: str = ""
+}
+
+@derive(std.Json)
+pub struct RuleReport {
+    pub schema: u64 = 1
+    pub project: str
+    pub proposed_count: u64
+    pub retire_count: u64
+    pub rules: Vec<RuleProposal> = []
+    pub trust: str = "Auto-distilled scoped rule proposals require human review before promotion. Superseded governing decisions automatically flag rules for retirement."
+}
+
+priv fn diet_dir(s: Workspace) -> str fails { Problem } {
+    if !separate_scope(s) { fail Problem.InvalidLink }
+    companion_dir(s.store,".marrow-diet")?
+}
+
+priv fn diet_origin(s: Workspace, root: str) -> str needs { FileReader } fails { Problem } {
+    let key: Vec<str> = ["Marrow context diet v1",s.project.clone(),root.clone()]
+    digest_bytes(std.json.encode(key))?
+}
+
+priv fn query_terms(raw: str) -> Vec<str> {
+    let clean = std.text.lower(raw.replace("/"," ").replace("\\"," ").replace("."," ").replace("_"," ").replace("-"," ").replace(":"," ").replace(","," "))
+    let stop: Vec<str> = ["the","and","for","with","from","into","that","this","make","fix","add","use","all","our","are","not","but","can","how","what","when"]
+    let out: Vec<str> = []
+    for part in clean.split(" ") {
+        let t = part.trim()
+        if t.len() >= 2 && !one_of(t,stop) && !out.contains(t) { out.push(move t) }
+    }
+    out
+}
+
+priv fn top_area(path: str) -> str {
+    let segs = path.split("/")
+    if segs.len() <= 1 { return "(root)" }
+    segs[0].clone()
+}
+
+pub fn precision_percent(history: Vec<DietTelemetry>) -> u64 {
+    let fetched = 0u64
+    let useful = 0u64
+    for row in history {
+        fetched += row.fetched.len()
+        for f in row.fetched {
+            if row.used.contains(f) { useful += 1 }
+        }
+    }
+    if fetched == 0 { return 100 }
+    (useful * 100) / fetched
+}
+
+pub fn build_task_pack(project: str, tree: Tree, graph: CodeGraph, notes: Option<Answer>,
+    history: Vec<DietTelemetry>, task: str) -> TaskBriefPack fails { Problem } {
+    if task.trim().is_empty() { fail Problem.BadRecord }
+    let terms = query_terms(task)
+    if terms.is_empty() { fail Problem.BadRecord }
+    // Track historical signal: boost files historically edited/cited, penalize repeated noise.
+    let hist_used: Map<str,u64> = Map.new()
+    let hist_noise: Map<str,u64> = Map.new()
+    for row in history {
+        for f in row.fetched {
+            if row.used.contains(f) {
+                hist_used.insert(f.clone(),(hist_used.lookup(f) ?? 0u64) + 1)
+            } else {
+                hist_noise.insert(f.clone(),(hist_noise.lookup(f) ?? 0u64) + 1)
+            }
+        }
+    }
+    let file_syms: Map<str,Vec<str>> = Map.new()
+    let scores: Map<str,u64> = Map.new()
+    let reasons: Map<str,str> = Map.new()
+    let matched_spots: Vec<u64> = []
+    for i in 0..graph.spots.len() {
+        let sp = graph.spots[i]
+        let list = file_syms.lookup(sp.file) ?? []
+        if list.len() < 8 && !list.contains(sp.label) {
+            list.push(sp.label.clone())
+            file_syms.insert(sp.file.clone(),move list)
+        }
+        let low_sym = std.text.lower(sp.label)
+        let low_file = std.text.lower(sp.file)
+        let hit = 0u64
+        for t in terms {
+            if low_sym == t { hit += 25 }
+            else if low_sym.contains(t) { hit += 12 }
+            if low_file.contains(t) { hit += 6 }
+        }
+        if hit > 0 {
+            matched_spots.push(i)
+            scores.insert(sp.file.clone(),(scores.lookup(sp.file) ?? 0u64) + hit)
+            if !reasons.contains(sp.file) { reasons.insert(sp.file.clone(),"Matched symbol '${sp.label}'") }
+        }
+    }
+    // 1-hop graph neighbors (callers, callees, and covering tests)
+    let linked_tests: Vec<str> = []
+    for idx in matched_spots {
+        let sp = graph.spots[idx]
+        for e in sp.incoming {
+            let caller = graph.spots[e.from]
+            scores.insert(caller.file.clone(),(scores.lookup(caller.file) ?? 0u64) + 8)
+            if !reasons.contains(caller.file) { reasons.insert(caller.file.clone(),"Caller of ${sp.label}") }
+            if caller.kind == "test" || is_test_path(caller.file) {
+                let loc = "${caller.file}#L${caller.line} (${caller.label})"
+                if !linked_tests.contains(loc) { linked_tests.push(move loc) }
+            }
+        }
+        for e in sp.outgoing {
+            let callee = graph.spots[e.to]
+            scores.insert(callee.file.clone(),(scores.lookup(callee.file) ?? 0u64) + 6)
+            if !reasons.contains(callee.file) { reasons.insert(callee.file.clone(),"Called by ${sp.label}") }
+        }
+    }
+    // Score direct path matches + active decisions/reviews
+    let decisions: Vec<str> = []
+    if notes is .Some(ans) {
+        for r in ans.results {
+            let hay = std.text.lower("${r.topic} ${r.title} ${r.summary} ${r.id}")
+            let matched = for t in terms { if hay.contains(t) { break true } } else { false }
+            if matched || r.status == "review" {
+                let label_line = "[${r.status}] ${r.id} (${r.topic}): ${r.title}"
+                if !decisions.contains(label_line) { decisions.push(move label_line) }
+                for loc in r.locators {
+                    let f = loc.split("#L")[0].trim()
+                    if !f.is_empty() {
+                        scores.insert(f.clone(),(scores.lookup(f) ?? 0u64) + 10)
+                        if !reasons.contains(f) { reasons.insert(f.clone(),"Cited by active note ${r.id}") }
+                    }
+                }
+            }
+        }
+    }
+    let full_bytes = 0u64
+    let scored_nodes: Vec<PackFile> = []
+    for n in tree.paths {
+        if n.state != "source" { continue }
+        full_bytes += n.size
+        let low = std.text.lower(n.path)
+        let sc = scores.lookup(n.path) ?? 0u64
+        for t in terms { if low.contains(t) { sc += 10 } }
+        let used_boost = (hist_used.lookup(n.path) ?? 0u64) * 5
+        let noise_pen = (hist_noise.lookup(n.path) ?? 0u64) * 3
+        if sc > 0 {
+            sc += used_boost
+            if sc > noise_pen + 1 { sc -= noise_pen }
+            let role = if is_test_path(n.path) { "test" } else if is_markdown(n.path) { "doc" } else { "source" }
+            let syms = file_syms.lookup(n.path) ?? []
+            let why = reasons.lookup(n.path) ?? "Direct path match"
+            scored_nodes.push(PackFile { path:n.path.clone(),role:move role,score:sc,bytes:n.size,
+                est_tokens:(n.size + 3) / 4,symbols:move syms,reason:move why })
+        }
+    }
+    // Select top <= 10 highest-scoring whole files deterministically
+    let picked: Vec<PackFile> = []
+    let picked_paths: Set<str> = Set.new()
+    let cap = std.num.min(10u64,scored_nodes.len())
+    for _ in 0..cap {
+        let best_i = 0u64
+        let found = false
+        for i in 0..scored_nodes.len() {
+            if picked_paths.contains(scored_nodes[i].path) { continue }
+            if !found || scored_nodes[i].score > scored_nodes[best_i].score ||
+                (scored_nodes[i].score == scored_nodes[best_i].score && scored_nodes[i].path < scored_nodes[best_i].path) {
+                best_i = i
+                found = true
+            }
+        }
+        if !found { break }
+        picked_paths.insert(scored_nodes[best_i].path.clone())
+        picked.push(scored_nodes[best_i].clone())
+    }
+    // Build explicit Named Omission Manifest grouped by top-level area
+    let area_counts: Map<str,u64> = Map.new()
+    let area_bytes: Map<str,u64> = Map.new()
+    let area_keys: Vec<str> = []
+    let pack_bytes = 0u64
+    let files_omitted = 0u64
+    for p in picked { pack_bytes += p.bytes }
+    for n in tree.paths {
+        if n.state != "source" || picked_paths.contains(n.path) { continue }
+        files_omitted += 1
+        let area = top_area(n.path)
+        if !area_counts.contains(area) { area_keys.push(area.clone()) }
+        area_counts.insert(area.clone(),(area_counts.lookup(area) ?? 0u64) + 1)
+        area_bytes.insert(area.clone(),(area_bytes.lookup(area) ?? 0u64) + n.size)
+    }
+    area_keys.sort()
+    let omissions: Vec<OmittedGroup> = []
+    for area in area_keys {
+        let cnt = area_counts.lookup(area) ?? 0u64
+        let by = area_bytes.lookup(area) ?? 0u64
+        let cmd = if area == "(root)" { "files ." } else { "files $area/" }
+        omissions.push(OmittedGroup { area:area.clone(),file_count:cnt,bytes:by,est_tokens:(by + 3) / 4,retrieve_via:move cmd })
+    }
+    let full_tok = (full_bytes + 3) / 4
+    let pack_tok = (pack_bytes + 3) / 4
+    let saved_tok = if full_tok > pack_tok { full_tok - pack_tok } else { 0u64 }
+    let pct = if full_tok > 0 { (saved_tok * 100) / full_tok } else { 0u64 }
+    let rec = DietReceipt { full_workspace_bytes:full_bytes,full_workspace_est_tokens:full_tok,
+        pack_bytes:pack_bytes,pack_est_tokens:pack_tok,saved_est_tokens:saved_tok,savings_percent:pct,
+        files_included:picked.len(),files_omitted:files_omitted,tests_linked:linked_tests.len(),
+        decisions_included:decisions.len(),historical_precision_pct:precision_percent(history) }
+    TaskBriefPack { project:project.clone(),task:task.trim(),included:move picked,linked_tests:move linked_tests,
+        active_decisions:move decisions,omissions:move omissions,receipt:move rec }
+}
+
+// Auto-distill scoped project rules from repeated corrections or failures,
+// and flag any rule whose governing decision was superseded for retirement.
+pub fn distill_rules(project: str, journal: Option<Journal>, facts: Option<FactBook>) -> RuleReport {
+    let rules: Vec<RuleProposal> = []
+    let proposed = 0u64
+    let retire = 0u64
+    if journal is .Some(j) {
+        if !j.entries.is_empty() {
+            let links_opt: Option<Timeline> = try timeline(j)
+            if links_opt is .Some(links) {
+                let topic_counts: Map<str,u64> = Map.new()
+                let topic_latest: Map<str,u64> = Map.new()
+                let topic_ids: Map<str,Vec<str>> = Map.new()
+                let topic_keys: Vec<str> = []
+                for i in 0..j.entries.len() {
+                    let e = j.entries[i]
+                    if !topic_counts.contains(e.topic) { topic_keys.push(e.topic.clone()) }
+                    topic_counts.insert(e.topic.clone(),(topic_counts.lookup(e.topic) ?? 0u64) + 1)
+                    topic_latest.insert(e.topic.clone(),i)
+                    let ids = topic_ids.lookup(e.topic) ?? []
+                    ids.push(e.id.clone())
+                    topic_ids.insert(e.topic.clone(),move ids)
+                }
+                topic_keys.sort()
+                for topic in topic_keys {
+                    let cnt = topic_counts.lookup(topic) ?? 0u64
+                    if cnt < 2 { continue }
+                    let .Some(last_i) = topic_latest.lookup(topic) else { continue }
+                    let latest = j.entries[last_i]
+                    let all_ids = topic_ids.lookup(topic) ?? []
+                    let superseded = links.successor.contains(latest.id)
+                    let ev: Vec<str> = []
+                    for c in latest.cites { ev.push("${c.file}#L${c.line}") }
+                    let st = if superseded { "retire-candidate" } else { "proposed" }
+                    let ret = if superseded { "Latest cited decision ${latest.id} was superseded by ${links.successor.lookup(latest.id) ?? ""}." } else { "" }
+                    if superseded { retire += 1 } else { proposed += 1 }
+                    rules.push(RuleProposal { id:"rule-topic-${std.text.lower(topic)}",scope:topic.clone(),trigger_count:cnt,
+                        status:move st,title:"Scoped guardrail for $topic (${latest.title})",
+                        rule_text:"Follow ${latest.id}: ${latest.text}",source_ids:move all_ids,evidence:move ev,retirement_reason:move ret })
+                }
+            }
+        }
+    }
+    if facts is .Some(fb) {
+        let cmd_fails: Map<str,u64> = Map.new()
+        let cmd_order: Vec<str> = []
+        let cmd_paths: Map<str,Vec<str>> = Map.new()
+        let cmd_resolved: Set<str> = Set.new()
+        for f in fb.facts {
+            if f.kind == "test-run" && f.command != "" {
+                if f.status == "failed" {
+                    if !cmd_fails.contains(f.command) { cmd_order.push(f.command.clone()) }
+                    cmd_fails.insert(f.command.clone(),(cmd_fails.lookup(f.command) ?? 0u64) + 1)
+                    let ps = cmd_paths.lookup(f.command) ?? []
+                    for p in f.paths { if !ps.contains(p) { ps.push(p.clone()) } }
+                    cmd_paths.insert(f.command.clone(),move ps)
+                    let _ = cmd_resolved.remove(f.command)
+                } else if f.status == "passed" {
+                    cmd_resolved.insert(f.command.clone())
+                }
+            }
+        }
+        for cmd in cmd_order {
+            let cnt = cmd_fails.lookup(cmd) ?? 0u64
+            if cnt < 2 { continue }
+            let retired = cmd_resolved.contains(cmd)
+            let st = if retired { "retire-candidate" } else { "proposed" }
+            let ret = if retired { "Subsequent passing test-run recorded for '$cmd'." } else { "" }
+            if retired { retire += 1 } else { proposed += 1 }
+            let ev = cmd_paths.lookup(cmd) ?? []
+            rules.push(RuleProposal { id:"rule-check-${rules.len()+1}",scope:"verification",trigger_count:cnt,
+                status:move st,title:"Run '$cmd' before handoff (failed $cnt times)",
+                rule_text:"Repeated failure observed ($cnt×) for '$cmd'. Verify passing output before proposing changes.",
+                source_ids:["mechanical:test-run"],evidence:move ev,retirement_reason:move ret })
+        }
+    }
+    RuleReport { project:project.clone(),proposed_count:proposed,retire_count:retire,rules:move rules }
+}
+
+priv fn read_diet_history(s: Workspace) -> Vec<DietTelemetry>
+    needs { Folder, FileReader, std.sys.Fs } fails { Problem, std.json.Bad } {
+    let dir = diet_dir(s)?
+    if !(std.sys.Fs.exists(dir) ?? false) { return [] }
+    let root = root_token(s.source)?
+    let origin = diet_origin(s,root)?
+    let id: [u64;2] = [0,0]
+    let pin = Folder.pin(dir,mut id)
+    if pin == 0 { fail Problem.Incomplete }
+    defer unpin_directory(pin)
+    let list = parts_in(dir)?
+    let head = origin.clone()
+    let count = 0u64
+    let out: Vec<DietTelemetry> = []
+    let cap = std.num.max(s.limit,524288u64)
+    let left = cap
+    for i in 0..list.ordered.len() {
+        let .Some(name) = list.ordered.lookup(i+1) else { fail Problem.InvalidLink }
+        let body = read_part(dir,name,left)?
+        if body.len() == 0 || body.len() > left { fail Problem.Incomplete }
+        left -= body.len()
+        let row = std.json.decode<DietTelemetry>(body)?
+        let h = name.split("-")[1].split(".")[0].clone()
+        if row.schema != 1 || row.project != s.project || row.root != root || row.number != count+1 || row.parent != head {
+            fail Problem.BadRecord
+        }
+        count = row.number
+        head = move h
+        out.push(move row)
+    }
+    out
+}
+
+priv fn append_diet_telemetry(s: Workspace, task: str, fetched: Vec<str>, used: Vec<str>) -> DietTelemetry
+    needs { Folder, FileReader, std.sys.Fs, IndexDisk } fails { Problem, std.json.Bad } {
+    if !label(task) { fail Problem.BadRecord }
+    let dir = diet_dir(s)?
+    if !(std.sys.Fs.exists(dir) ?? false) {
+        let mk: Option<()> = try std.sys.Fs.make_dir_all(dir)
+        if mk.is_none() { fail Problem.Incomplete }
+    }
+    let root = root_token(s.source)?
+    let id: [u64;2] = [0,0]
+    let pin = Folder.pin(dir,mut id)
+    if pin == 0 { fail Problem.Incomplete }
+    defer unpin_directory(pin)
+    let writer = IndexDisk.own(pin)
+    if writer == 0 { fail Problem.Duplicate }
+    defer IndexDisk.leave(writer)
+    let origin = diet_origin(s,root)?
+    let list = parts_in(dir)?
+    let head = origin.clone()
+    let count = 0u64
+    let cap = std.num.max(s.limit,524288u64)
+    let left = cap
+    for i in 0..list.ordered.len() {
+        let .Some(name) = list.ordered.lookup(i+1) else { fail Problem.InvalidLink }
+        let body = read_part(dir,name,left)?
+        if body.len() == 0 || body.len() > left { fail Problem.Incomplete }
+        left -= body.len()
+        let prev = std.json.decode<DietTelemetry>(body)?
+        let h = name.split("-")[1].split(".")[0].clone()
+        if prev.schema != 1 || prev.project != s.project || prev.root != root || prev.number != count+1 || prev.parent != head {
+            fail Problem.BadRecord
+        }
+        count = prev.number
+        head = move h
+    }
+    let entry = DietTelemetry { project:s.project.clone(),root:root.clone(),number:count+1,parent:head.clone(),
+        task:task.clone(),fetched:fetched.clone(),used:used.clone(),at:IndexDisk.clock() }
+    let body = std.json.encode(entry)
+    if body.len() > cap { fail Problem.Incomplete }
+    let hash = digest_bytes(body)?
+    if IndexDisk.publish(pin,writer,entry.number,body,hash,cap,6000000000,0) != 1 { fail Problem.Incomplete }
+    entry
+}
+
+pub fn pack_answer(pack: TaskBriefPack) -> Answer {
+    let rows: Vec<Finding> = []
+    let r = pack.receipt
+    rows.push(Finding { id:"diet-receipt",topic:"ContextDiet",kind:"receipt",status:"recorded",
+        title:"Task brief pack saved ${r.savings_percent}% (~${r.saved_est_tokens} tokens)",
+        summary:"Selected ${r.files_included} whole files (~${r.pack_est_tokens} tok) out of ${r.files_included+r.files_omitted} workspace files (~${r.full_workspace_est_tokens} tok). Historical precision: ${r.historical_precision_pct}%.",
+        byline:"Context-Diet   /   ${r.tests_linked} linked test(s)",replaces:"",depends:[],issues:[],
+        locators:["Task   ${pack.task}","Included   ${r.files_included} files (${r.pack_bytes} bytes)","Omitted   ${r.files_omitted} files (${r.full_workspace_bytes-r.pack_bytes} bytes)"] })
+    for f in pack.included {
+        let locs: Vec<str> = [f.path.clone(),"Size   ${f.bytes} bytes (~${f.est_tokens} tok)"]
+        for s in f.symbols { locs.push("Symbol   $s") }
+        rows.push(Finding { id:"pack-${f.path}",topic:"ContextDiet",kind:f.role.clone(),status:"source",
+            title:f.path.clone(),summary:"${f.reason} (relevance score ${f.score}).",
+            byline:"Included whole file   /   ~${f.est_tokens} tok",replaces:"",depends:[],issues:[],locators:move locs })
+    }
+    for om in pack.omissions {
+        rows.push(Finding { id:"omit-${om.area}",topic:"Omissions",kind:"omission",status:"observed",
+            title:"Omitted: ${om.area} (${om.file_count} files, ~${om.est_tokens} tok)",
+            summary:"Named omission. Fetch on demand via: ${om.retrieve_via}",
+            byline:"Named Omission Manifest",replaces:"",depends:[],issues:[],locators:["Retrieve   ${om.retrieve_via}"] })
+    }
+    let omitted_names: Vec<str> = []
+    for om in pack.omissions { omitted_names.push("${om.area} (${om.file_count})") }
+    Answer { project:pack.project.clone(),revision:"Context-Diet pack   /   ${r.savings_percent}% saved",
+        trust:pack.trust.clone(),results:move rows,omitted:move omitted_names }
+}
+
+pub fn rules_answer(report: RuleReport) -> Answer {
+    let rows: Vec<Finding> = []
+    for r in report.rules {
+        let locs: Vec<str> = []
+        for sid in r.source_ids { locs.push("Source   $sid") }
+        for ev in r.evidence { locs.push(ev.clone()) }
+        let issues: Vec<str> = if r.retirement_reason != "" { [r.retirement_reason.clone()] } else { [] }
+        let st = if r.status == "retire-candidate" { "review" } else { "pending" }
+        rows.push(Finding { id:r.id.clone(),topic:"Rules",kind:"rule",status:move st,
+            title:r.title.clone(),summary:r.rule_text.clone(),
+            byline:"Scope ${r.scope}   /   ${r.trigger_count} observations   /   ${r.status}",
+            replaces:"",depends:[],issues:move issues,locators:move locs })
+    }
+    Answer { project:report.project.clone(),revision:"Auto-distilled rules   /   ${report.proposed_count} proposed, ${report.retire_count} retire",
+        trust:report.trust.clone(),results:move rows,omitted:[] }
+}

@@ -1,0 +1,7 @@
+namespace marrow.cli
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, marrow.FileReader, marrow.Window, marrow.Folder, marrow.IndexDisk } {
+        marrow.marrow_cli()?
+    }
+}

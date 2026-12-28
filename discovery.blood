@@ -1,0 +1,164 @@
+namespace marrow
+
+@derive(std.Json)
+pub struct Node {
+    pub path: str
+    pub state: str
+    pub identity: str = ""
+    pub digest: str = ""
+    pub size: u64 = 0
+    pub lines: u64 = 0
+}
+
+@derive(std.Json)
+pub struct Tree {
+    pub schema: u64
+    pub project: str
+    pub root: str
+    pub paths: Vec<Node>
+    pub repositories: Vec<str>
+    pub withheld: u64 = 0
+    pub folders: u64 = 0
+}
+
+@derive(std.Json)
+pub struct TreeChange {
+    pub path: str
+    pub status: str
+    pub from: str = ""
+    pub before: str = ""
+    pub after: str = ""
+}
+
+@derive(std.Json)
+pub struct TreeDelta {
+    pub project: str
+    pub changes: Vec<TreeChange>
+    pub unchanged: u64 = 0
+    pub uncertain: u64 = 0
+    pub unverified: Vec<str> = []
+    pub withheld: u64 = 0
+}
+
+pub fn discoverable(path: str) -> bool {
+    if !allowed_reference(path) { return false }
+    for part in std.text.ascii_lower_str(path).split("/") {
+        if one_of(part,[".agent",".agents",".azure",".config",".kube",".docker",".netrc",".pypirc",
+            ".gitconfig",".npmrc","id_dsa","id_ecdsa","known_hosts","authorized_keys","cookies","cookies.sqlite",
+            "login data","local state","session.json","secrets","credentials","secrets.yaml","secrets.yml",
+            "application data","appdata","user data","profiles","vault","marrow-stores","node_repl"]) { return false }
+        let stem = part.split(".")[0]
+        if one_of(stem,["secret","secrets","credential","credentials","auth","access_token","token","tokens","passwords","private_key"]) ||
+            part.ends_with(".jks") || part.ends_with(".keystore") || part.ends_with(".ppk") || part.ends_with(".env") { return false }
+    }
+    true
+}
+
+pub fn generated(leaf: str) -> bool {
+    one_of(std.text.ascii_lower_str(leaf),["node_modules","target","dist","__pycache__",".cache",".next",
+        ".venv",".turbo","coverage",".blood","graphify-out",".marrow",".pytest_cache",".parcel-cache"])
+}
+
+pub fn source_text(path: str) -> bool {
+    let pieces = std.text.ascii_lower_str(path).split("/")
+    let name = pieces[pieces.len()-1]
+    let parts = name.split(".")
+    one_of(name,["makefile","dockerfile","cmakelists.txt"]) ||
+        (parts.len() > 1 && one_of(parts[parts.len()-1],["blood","ts","js","mjs","tsx","jsx","cjs","mts","rs","py","md",
+        "mdx","sql","json","toml","yml","yaml","c","cpp","h","hpp","css","html","xml","ps1","cmd","sh","txt","csv","ini"]))
+}
+
+priv struct TreeIndex {
+    names: Map<str,u64>
+    stable: Map<str,u64>
+    repeated: Set<str>
+}
+
+priv fn tree_index(tree: Tree) -> TreeIndex fails { Problem } {
+    if tree.schema != 1 || !simple_id(tree.project) || !simple_id(tree.root) { fail Problem.BadHeader }
+    let idx = TreeIndex { names:Map.new(),stable:Map.new(),repeated:Set.new() }
+    for i in 0..tree.paths.len() {
+        let item = tree.paths[i]
+        if !discoverable(item.path) || idx.names.contains(item.path) ||
+            !one_of(item.state,["source","reference","unavailable","unstable","excluded","link","other"]) { fail Problem.BadRecord }
+        idx.names.insert(item.path.clone(),i)
+        if item.state == "source" {
+            if !identifier(item.digest,64) || !simple_id(item.identity) { fail Problem.BadRecord }
+            if idx.stable.contains(item.identity) { idx.repeated.insert(item.identity.clone()) }
+            idx.stable.insert(item.identity.clone(),i)
+        } else if item.digest != "" { fail Problem.BadRecord }
+    }
+    idx
+}
+
+priv fn uncertain_state(state: str) -> bool {
+    state == "unavailable" || state == "unstable" || state == "other"
+}
+
+priv fn coverage_gap(path: str, tree: Tree, index: TreeIndex) -> bool {
+    let prefix = parent_scope(path).clone()
+    while prefix != "" {
+        let parent = prefix[0..prefix.len()-1]
+        if index.names.lookup(parent) is .Some(i) {
+            let state = tree.paths[i].state
+            if uncertain_state(state) || state == "excluded" || state == "link" { return true }
+        }
+        prefix = parent_scope(parent).clone()
+    }
+    false
+}
+
+pub fn difference(before: Tree, after: Tree) -> TreeDelta fails { Problem } {
+    if before.root != after.root || before.project != after.project { fail Problem.BadHeader }
+    let left = tree_index(before)?
+    let right = tree_index(after)?
+    let result = TreeDelta { project:after.project.clone(),changes:[],withheld:after.withheld }
+    let moved: Set<str> = Set.new()
+    for item in after.paths {
+        let d = TreeChange { path:item.path.clone(),status:"added",after:item.digest.clone() }
+        if uncertain_state(item.state) || item.state == "excluded" || item.state == "link" {
+            d.status = item.state.clone()
+            if uncertain_state(item.state) { result.uncertain += 1 }
+        }
+        if left.names.lookup(item.path) is .Some(i) {
+            let old = before.paths[i]
+            d.before = old.digest.clone()
+            if item.state == "source" {
+                if old.state != "source" { d.status = "available" }
+                else if item.digest != old.digest { d.status = "edited" }
+                else if item.identity != old.identity { d.status = "replaced" }
+                else { result.unchanged += 1; continue }
+            } else if item.state == "reference" {
+                // Metadata equality is never proof of byte equality.
+                result.uncertain += 1
+                result.unverified.push(item.path.clone())
+                if old.state == "reference" && old.size == item.size && old.identity == item.identity { continue }
+                d.status = "metadata"
+            } else if old.state == item.state { continue }
+        } else if item.state == "source" {
+            if left.stable.lookup(item.identity) is .Some(n) {
+                let old = before.paths[n]
+                if !right.names.contains(old.path) && !left.repeated.contains(item.identity) &&
+                    !right.repeated.contains(item.identity) && item.digest == old.digest &&
+                    !coverage_gap(old.path,after,right) {
+                    d.status = "moved"
+                    d.from = old.path.clone()
+                    d.before = old.digest.clone()
+                    moved.insert(old.path.clone())
+                }
+            }
+            if d.status == "added" && coverage_gap(item.path,before,left) { d.status = "available" }
+        }
+        result.changes.push(move d)
+    }
+    for old in before.paths {
+        if right.names.contains(old.path) || moved.contains(old.path) { continue }
+        // The same policy already validated this exact name in both snapshots.
+        // Missing from the approved scope does not imply physical destruction.
+        let unknown = coverage_gap(old.path,after,right) || old.state != "source"
+        if unknown { result.uncertain += 1 }
+        result.changes.push(TreeChange { path:old.path.clone(), before:old.digest.clone(),
+            status:if unknown { "unseen" } else { "left-scope" } })
+    }
+    result
+}

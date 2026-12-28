@@ -1,0 +1,102 @@
+namespace marrow
+
+// Explicit multi-root & Git/worktree-aware scoping with exclusions
+// and loop-free index isolation across every granted root.
+
+@derive(std.Json)
+pub struct RootGrant {
+    pub alias: str
+    pub source: str
+    pub exclude: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct MultiRootConfig {
+    pub schema: u64 = 1
+    pub project: str
+    pub roots: Vec<RootGrant>
+    pub store: str
+    pub limit: u64
+}
+
+@derive(std.Json)
+pub struct RootStatus {
+    pub alias: str
+    pub source: str
+    pub root_token: str
+    pub files: u64
+    pub excluded_by_rule: u64
+    pub git: GitState
+}
+
+@derive(std.Json)
+pub struct MultiRootReport {
+    pub schema: u64 = 1
+    pub project: str
+    pub total_files: u64
+    pub roots: Vec<RootStatus> = []
+    pub tree: Tree
+    pub trust: str = "Explicit multi-root observation. Each root preserves independent Git branch/worktree identity and stays isolated from the private store."
+}
+
+pub fn valid_multi_root(cfg: MultiRootConfig) -> bool {
+    if cfg.schema != 1 || !simple_id(cfg.project) || cfg.roots.is_empty() || cfg.limit == 0 { return false }
+    let store_norm = normalize_slashes(cfg.store)
+    if !marrow_store_path(store_norm,".marrow-index") { return false }
+    let aliases: Set<str> = Set.new()
+    for i in 0..cfg.roots.len() {
+        let r = cfg.roots[i]
+        let src = r.source.replace("\\","/")
+        if !simple_id(r.alias) || !aliases.insert(r.alias.clone()) || !scan_root_valid(src) { return false }
+        if !distinct_roots(src,store_norm) { return false }
+        for ex in r.exclude { if !label(ex) { return false } }
+        for j in (i+1)..cfg.roots.len() {
+            if !distinct_roots(src,cfg.roots[j].source.replace("\\","/")) { return false }
+        }
+    }
+    true
+}
+
+pub fn excluded_by_pattern(rel: str, rules: Vec<str>) -> bool {
+    let norm = canonical_name(rel)
+    for raw in rules {
+        let pat = canonical_name(raw)
+        if pat.is_empty() { continue }
+        if norm == pat || norm.starts_with("$pat/") || norm.contains("/$pat/") || norm.ends_with("/$pat") {
+            return true
+        }
+    }
+    false
+}
+
+pub fn scan_multi_root(cfg: MultiRootConfig) -> MultiRootReport needs { Folder, FileReader, std.sys.Fs } fails { Problem } {
+    if !valid_multi_root(cfg) { fail Problem.InvalidLink }
+    let combined = Tree { schema:1,project:cfg.project.clone(),root:"multiroot",paths:[],repositories:[] }
+    let statuses: Vec<RootStatus> = []
+    let total = 0u64
+    for r in cfg.roots {
+        let src = r.source.replace("\\","/")
+        let tree = inspect_tree(src,r.alias)?
+        let git = probe_git_state(src)
+        let kept = 0u64
+        let skipped = 0u64
+        for n in tree.paths {
+            if excluded_by_pattern(n.path,r.exclude) {
+                skipped += 1
+                continue
+            }
+            let prefixed = n.clone()
+            prefixed.path = "${r.alias}/${n.path}"
+            combined.paths.push(move prefixed)
+            if n.state == "source" { kept += 1; total += 1 }
+        }
+        for repo in tree.repositories {
+            combined.repositories.push(if repo == "." { r.alias.clone() } else { "${r.alias}/$repo" })
+        }
+        combined.folders += tree.folders
+        combined.withheld += tree.withheld
+        statuses.push(RootStatus { alias:r.alias.clone(),source:move src,root_token:tree.root.clone(),
+            files:kept,excluded_by_rule:skipped,git:move git })
+    }
+    MultiRootReport { project:cfg.project.clone(),total_files:total,roots:move statuses,tree:move combined }
+}

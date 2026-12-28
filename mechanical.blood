@@ -1,0 +1,376 @@
+namespace marrow
+
+// Auto-captured mechanical facts: objective machine observations
+// (file edits, Git branch/commit/worktree, test runs, stale citations)
+// recorded without approval friction, strictly separate from human-reviewed
+// decisions, taste, and overrides in RecordBook.
+
+@derive(std.Json)
+pub struct GitState {
+    pub present: bool = false
+    pub state: str = "none"
+    pub branch: str = ""
+    pub commit: str = ""
+    pub worktree: str = ""
+}
+
+@derive(std.Json)
+pub struct MechanicalFact {
+    pub schema: u64 = 1
+    pub project: str
+    pub root: str
+    pub number: u64
+    pub parent: str
+    pub kind: str
+    pub source: str
+    pub status: str
+    pub summary: str
+    pub at: u64
+    pub branch: str = ""
+    pub commit: str = ""
+    pub worktree: str = ""
+    pub command: str = ""
+    pub exit_code: i64 = 0
+    pub paths: Vec<str> = []
+    pub citations: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct FactBook {
+    pub schema: u64 = 1
+    pub project: str
+    pub head: str
+    pub count: u64 = 0
+    pub interrupted: u64 = 0
+    pub git: GitState
+    pub facts: Vec<MechanicalFact> = []
+    pub trust: str = "Auto-captured mechanical observations only. Distinct from human-reviewed decisions, taste and overrides."
+}
+
+priv fn companion_dir(store: str, suffix: str) -> str fails { Problem } {
+    if !store.ends_with(".marrow-index") || store.len() <= 13 { fail Problem.InvalidLink }
+    let stem = "${store[0..store.len()-13]}"
+    "$stem$suffix"
+}
+
+priv fn facts_dir(s: Workspace) -> str fails { Problem } {
+    if !separate_scope(s) { fail Problem.InvalidLink }
+    companion_dir(s.store,".marrow-facts")?
+}
+
+priv fn read_small_text(path: str, limit: u64) -> str needs { FileReader } fails { Problem, std.Malformed } {
+    let norm = path.replace("\\","/")
+    let slash = parent_scope(norm)
+    if slash.len() < 1 { fail Problem.InvalidLink }
+    let dir = if slash == "/" { "/" } else { "${slash[0..slash.len()-1]}" }
+    let name = file_title(norm)
+    let buf = std.bytes.Bytes.zeroed(limit)
+    let _ = file_status(dir,name,mut buf,limit)?
+    buf.into_str()?
+}
+
+priv fn resolve_git_ref(git_dir: str, ref_name: str) -> str needs { FileReader } {
+    let direct: Option<str> = try read_small_text("$git_dir/$ref_name",256)
+    if direct is .Some(raw) {
+        let sha = raw.trim()
+        if identifier(sha,40) { return sha }
+    }
+    let packed: Option<str> = try read_small_text("$git_dir/packed-refs",524288)
+    if packed is .Some(body) {
+        for line in body.lines() {
+            let t = line.trim()
+            if t.is_empty() || t.starts_with("#") || t.starts_with("^") { continue }
+            let parts = t.split(" ")
+            if parts.len() >= 2 && parts[1].trim() == ref_name && identifier(parts[0].trim(),40) {
+                return parts[0].trim()
+            }
+        }
+    }
+    ""
+}
+
+// Pure read-only native BLOOD Git probe: detects standard repos, detached HEAD,
+// and linked worktrees without spawning git.exe.
+pub fn probe_git_state(source: str) -> GitState needs { FileReader, std.sys.Fs } {
+    let dot_git = "$source/.git"
+    if !(std.sys.Fs.exists(dot_git) ?? false) { return GitState {} }
+    let git_dir = dot_git.clone()
+    let worktree_name = "main"
+    let is_worktree = false
+    let ptr: Option<str> = try read_small_text(dot_git,4096)
+    if ptr is .Some(raw) {
+        let trimmed = raw.trim()
+        if trimmed.starts_with("gitdir:") {
+            let target = trimmed[7..trimmed.len()].trim().replace("\\","/")
+            git_dir = if is_windows_abs(target) || is_posix_abs(target) { target } else { "$source/$target" }
+            is_worktree = true
+            worktree_name = file_title(git_dir)
+        }
+    }
+    let head_raw: Option<str> = try read_small_text("$git_dir/HEAD",1024)
+    let .Some(head_text) = head_raw else { return GitState { present:true,state:"unreadable",worktree:move worktree_name } }
+    let head = head_text.trim()
+    if head.starts_with("ref:") {
+        let ref_name = head[4..head.len()].trim()
+        let branch = if ref_name.starts_with("refs/heads/") { "${ref_name[11..ref_name.len()]}" } else { ref_name.clone() }
+        let sha = resolve_git_ref(git_dir,ref_name)
+        if sha == "" && is_worktree {
+            let common_raw: Option<str> = try read_small_text("$git_dir/commondir",1024)
+            if common_raw is .Some(c) {
+                let cpath = c.trim().replace("\\","/")
+                let resolved = if is_windows_abs(cpath) || is_posix_abs(cpath) { cpath } else { std.path.normalize("$git_dir/$cpath").replace("\\","/") }
+                sha = resolve_git_ref(resolved,ref_name)
+            }
+        }
+        let kind = if is_worktree { "worktree" } else { "branch" }
+        return GitState { present:true,state:move kind,branch:move branch,commit:move sha,worktree:move worktree_name }
+    }
+    if identifier(head,40) {
+        return GitState { present:true,state:if is_worktree { "worktree-detached" } else { "detached" },
+            branch:"HEAD",commit:move head,worktree:move worktree_name }
+    }
+    GitState { present:true,state:"unknown",worktree:move worktree_name }
+}
+
+pub fn valid_fact(f: MechanicalFact, project: str, root: str, expected_num: u64, expected_parent: str) -> bool {
+    if f.schema != 1 || f.project != project || f.root != root || f.number != expected_num ||
+        f.parent != expected_parent || f.at == 0 || f.at > 9223372036854 { return false }
+    if !one_of(f.kind,["file-edit","git-state","test-run","stale-citation"]) { return false }
+    if !one_of(f.status,["observed","passed","failed","stale"]) { return false }
+    if !simple_id(f.source) || !label(f.summary) { return false }
+    true
+}
+
+priv fn fact_origin(s: Workspace, root: str) -> str needs { FileReader } fails { Problem } {
+    let key: Vec<str> = ["Marrow mechanical facts v1",s.project.clone(),root.clone()]
+    digest_bytes(std.json.encode(key))?
+}
+
+priv fn read_fact_book(s: Workspace, kind_filter: str) -> FactBook
+    needs { Folder, FileReader, std.sys.Fs } fails { Problem, std.json.Bad } {
+    let root = root_token(s.source)?
+    let origin = fact_origin(s,root)?
+    let git = probe_git_state(s.source)
+    let dir = facts_dir(s)?
+    if !(std.sys.Fs.exists(dir) ?? false) {
+        return FactBook { project:s.project.clone(),head:move origin,git:move git }
+    }
+    let id: [u64;2] = [0,0]
+    let pin = Folder.pin(dir,mut id)
+    if pin == 0 { fail Problem.Incomplete }
+    defer unpin_directory(pin)
+    let list = parts_in(dir)?
+    let head = origin.clone()
+    let count = 0u64
+    let out: Vec<MechanicalFact> = []
+    let cap = std.num.max(s.limit,524288u64)
+    let left = cap
+    for i in 0..list.ordered.len() {
+        let .Some(name) = list.ordered.lookup(i+1) else { fail Problem.InvalidLink }
+        let body = read_part(dir,name,left)?
+        if body.len() == 0 || body.len() > left { fail Problem.Incomplete }
+        left -= body.len()
+        let fact = std.json.decode<MechanicalFact>(body)?
+        let h = name.split("-")[1].split(".")[0].clone()
+        if !valid_fact(fact,s.project,root,count+1,head) { fail Problem.BadRecord }
+        count = fact.number
+        head = move h
+        if kind_filter == "" || fact.kind == kind_filter { out.push(move fact) }
+    }
+    FactBook { project:s.project.clone(),head:move head,count:count,interrupted:list.pending,git:move git,facts:move out }
+}
+
+priv fn append_fact(s: Workspace, mut fact: MechanicalFact) -> str
+    needs { Folder, FileReader, std.sys.Fs, IndexDisk } fails { Problem, std.json.Bad } {
+    let dir = facts_dir(s)?
+    if !(std.sys.Fs.exists(dir) ?? false) {
+        let mk: Option<()> = try std.sys.Fs.make_dir_all(dir)
+        if mk.is_none() { fail Problem.Incomplete }
+    }
+    let root = root_token(s.source)?
+    let id: [u64;2] = [0,0]
+    let pin = Folder.pin(dir,mut id)
+    if pin == 0 { fail Problem.Incomplete }
+    defer unpin_directory(pin)
+    let writer = IndexDisk.own(pin)
+    if writer == 0 { fail Problem.Duplicate }
+    defer IndexDisk.leave(writer)
+    let origin = fact_origin(s,root)?
+    let list = parts_in(dir)?
+    let head = origin.clone()
+    let count = 0u64
+    let cap = std.num.max(s.limit,524288u64)
+    let left = cap
+    for i in 0..list.ordered.len() {
+        let .Some(name) = list.ordered.lookup(i+1) else { fail Problem.InvalidLink }
+        let body = read_part(dir,name,left)?
+        if body.len() == 0 || body.len() > left { fail Problem.Incomplete }
+        left -= body.len()
+        let prev = std.json.decode<MechanicalFact>(body)?
+        let h = name.split("-")[1].split(".")[0].clone()
+        if !valid_fact(prev,s.project,root,count+1,head) { fail Problem.BadRecord }
+        count = prev.number
+        head = move h
+    }
+    fact.schema = 1
+    fact.project = s.project.clone()
+    fact.root = root.clone()
+    fact.number = count + 1
+    fact.parent = head.clone()
+    fact.at = IndexDisk.clock()
+    if !valid_fact(fact,s.project,root,count+1,head) { fail Problem.BadRecord }
+    let body = std.json.encode(fact)
+    if body.len() > cap { fail Problem.Incomplete }
+    let hash = digest_bytes(body)?
+    if IndexDisk.publish(pin,writer,fact.number,body,hash,cap,6000000000,0) != 1 { fail Problem.Incomplete }
+    hash
+}
+
+// Auto-capture verifiable observations on refresh with zero approval friction.
+priv fn auto_capture_refresh(p: LocalProject, s: Workspace, status: Observed) -> u64
+    needs { Folder, FileReader, std.sys.Fs, IndexDisk } {
+    let saved = 0u64
+    let git = probe_git_state(s.source)
+    let prior: Option<FactBook> = try read_fact_book(s,"")
+    if git.present {
+        let same_git = false
+        if prior is .Some(fb) {
+            let idx = fb.facts.len()
+            while idx > 0 {
+                idx -= 1
+                if fb.facts[idx].kind == "git-state" {
+                    same_git = fb.facts[idx].branch == git.branch && fb.facts[idx].commit == git.commit &&
+                        fb.facts[idx].worktree == git.worktree
+                    break
+                }
+            }
+        }
+        if !same_git {
+            let short = if git.commit.len() >= 10 { "${git.commit[0..10]}" } else { "unborn" }
+            let f = MechanicalFact { project:s.project.clone(),root:"",number:0,parent:"",kind:"git-state",
+                source:"git-probe",status:"observed",summary:"Git ${git.state} ${git.branch} at $short (${git.worktree}).",
+                at:0,branch:git.branch.clone(),commit:git.commit.clone(),worktree:git.worktree.clone() }
+            let ok: Option<str> = try append_fact(s,mut f)
+            if ok.is_some() { saved += 1 }
+        }
+    }
+    if !status.index.delta.changes.is_empty() {
+        let paths: Vec<str> = []
+        for c in status.index.delta.changes {
+            if paths.len() < 32 { paths.push("${c.status}:${c.path}") }
+        }
+        let n = status.index.delta.changes.len()
+        let f = MechanicalFact { project:s.project.clone(),root:"",number:0,parent:"",kind:"file-edit",
+            source:"marrow-refresh",status:"observed",
+            summary:"Refresh revision ${status.index.number} recorded $n file change(s).",
+            at:0,branch:git.branch.clone(),commit:git.commit.clone(),worktree:git.worktree.clone(),paths:move paths }
+        let ok: Option<str> = try append_fact(s,mut f)
+        if ok.is_some() { saved += 1 }
+    }
+    if has_notes(p) {
+        let rev: Option<Answer> = try ask_project(p,"review","")
+        if rev is .Some(ans) {
+            if !ans.results.is_empty() {
+                let ids: Vec<str> = []
+                let files: Vec<str> = []
+                for row in ans.results {
+                    ids.push(row.id.clone())
+                    for ch in row.changes { if ch.file != "" && !files.contains(ch.file) { files.push(ch.file.clone()) } }
+                }
+                let f = MechanicalFact { project:s.project.clone(),root:"",number:0,parent:"",kind:"stale-citation",
+                    source:"citation-check",status:"stale",
+                    summary:"${ids.len()} accepted note(s) reopened due to changed citations.",
+                    at:0,branch:git.branch.clone(),commit:git.commit.clone(),worktree:git.worktree.clone(),
+                    paths:move files,citations:move ids }
+                let ok: Option<str> = try append_fact(s,mut f)
+                if ok.is_some() { saved += 1 }
+            }
+        }
+    }
+    saved
+}
+
+pub struct TestRunSpec {
+    pub status: str
+    pub exit_code: i64
+    pub command: str
+    pub paths: Vec<str> = []
+}
+
+priv fn record_test_fact(s: Workspace, spec: TestRunSpec) -> MechanicalFact
+    needs { Folder, FileReader, std.sys.Fs, IndexDisk } fails { Problem, std.json.Bad } {
+    if !one_of(spec.status,["passed","failed"]) || !label(spec.command) { fail Problem.BadRecord }
+    let paths: Vec<str> = []
+    for part in spec.paths {
+        let t = part.trim().replace("\\","/")
+        if !t.is_empty() && allowed_reference(t) { paths.push(move t) }
+    }
+    let git = probe_git_state(s.source)
+    let f = MechanicalFact { project:s.project.clone(),root:"",number:0,parent:"",kind:"test-run",
+        source:"test-runner",status:spec.status.clone(),
+        summary:"Test run ${spec.status} (exit ${spec.exit_code}): ${spec.command}",at:0,
+        branch:git.branch.clone(),commit:git.commit.clone(),worktree:git.worktree.clone(),
+        command:spec.command.clone(),exit_code:spec.exit_code,paths:move paths }
+    let _ = append_fact(s,mut f)?
+    f
+}
+
+pub fn facts_answer(book: FactBook) -> Answer {
+    let rows: Vec<Finding> = []
+    if book.git.present {
+        let short = if book.git.commit.len() >= 10 { "${book.git.commit[0..10]}" } else { "unborn" }
+        rows.push(Finding { id:"mechanical-git",topic:"Mechanical",kind:"git",status:"observed",
+            title:"Git ${book.git.branch} ($short)",
+            summary:"Live Git state: ${book.git.state}, worktree ${book.git.worktree}, commit ${book.git.commit}.",
+            byline:"Git probe   /   live",replaces:"",depends:[],issues:[],
+            locators:["Branch   ${book.git.branch}","Commit   ${book.git.commit}","Worktree   ${book.git.worktree}"] })
+    }
+    let pos = book.facts.len()
+    let shown = 0u64
+    while pos > 0 && shown < 25 {
+        pos -= 1
+        let f = book.facts[pos]
+        let locs: Vec<str> = []
+        if f.command != "" { locs.push("Command   ${f.command}   (exit ${f.exit_code})") }
+        if f.branch != "" { locs.push("Git   ${f.branch}   ${f.commit}") }
+        for path in f.paths { locs.push(path.clone()) }
+        for c in f.citations { locs.push("Citation   $c") }
+        let stamp = if f.at > 0 && f.at <= 9223372036854 {
+            let ts = std.time.format_rfc3339(std.time.Timestamp { ns:(f.at*1000000).to_i64() })
+            "${ts[0..10]} ${ts[11..19]} UTC"
+        } else { "recorded" }
+        rows.push(Finding { id:"fact-${f.number}",topic:"Mechanical",kind:f.kind.clone(),status:f.status.clone(),
+            title:f.summary.clone(),summary:"Auto-captured by ${f.source}. No human approval required.",
+            byline:"${f.source}   /   $stamp",replaces:"",depends:[],issues:[],locators:move locs })
+        shown += 1
+    }
+    let short_head = if book.head.len() >= 10 { "${book.head[0..10]}" } else { book.head.clone() }
+    Answer { project:book.project.clone(),revision:"Mechanical facts ${book.count}   /   $short_head",
+        trust:book.trust.clone(),results:move rows,omitted:[] }
+}
+
+pub fn attach_mechanical_summary(mut out: Answer, book: FactBook) {
+    if book.git.present {
+        let short = if book.git.commit.len() >= 10 { "${book.git.commit[0..10]}" } else { "unborn" }
+        out.results.push(Finding { id:"mechanical-git",topic:"Mechanical",kind:"git",status:"observed",
+            title:"Git ${book.git.branch}   /   $short",
+            summary:"Observed ${book.git.state} on worktree ${book.git.worktree}.",
+            byline:"Auto-captured   /   live",replaces:"",depends:[],issues:[],
+            locators:["Branch   ${book.git.branch}","Commit   ${book.git.commit}","Worktree   ${book.git.worktree}"] })
+    }
+    // Surface latest test run and latest stale-citation signal if recorded.
+    let pos = book.facts.len()
+    let saw_test = false
+    while pos > 0 && !saw_test {
+        pos -= 1
+        let f = book.facts[pos]
+        if f.kind == "test-run" {
+            saw_test = true
+            let locs: Vec<str> = ["Command   ${f.command}   (exit ${f.exit_code})"]
+            for p in f.paths { locs.push(p.clone()) }
+            out.results.push(Finding { id:"fact-${f.number}",topic:"Mechanical",kind:"test-run",status:f.status.clone(),
+                title:f.summary.clone(),summary:"Latest auto-captured test outcome (distinct from human decisions).",
+                byline:"${f.source}   /   fact #${f.number}",replaces:"",depends:[],issues:[],locators:move locs })
+        }
+    }
+}

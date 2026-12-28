@@ -1,0 +1,46 @@
+namespace marrow
+
+test "first visit has evidence, no prior journal and no invented changes" {
+    let t = edited_pair()
+    t.paths.push(Node { path:"asset.mp4",state:"reference",size:100000 })
+    t.withheld = 2
+    let fresh = welcome(t)?
+    assert fresh.results.len() == 1 && fresh.project == t.project
+    assert fresh.results[0].locators.len() == 2 && fresh.results[0].summary.contains("2 private")
+    assert fresh.results[0].summary.contains("1 metadata")
+    assert fresh.trust.contains("No journal")
+    assert !std.json.encode(fresh).contains("asset.mp4")
+    let empty = welcome(sample_tree())?
+    assert empty.results[0].locators.is_empty()
+    assert empty.results[0].summary.contains("0 files")
+}
+
+test "a briefing keeps reviews and latest facts, never an obsolete next action" {
+    let b = example_journal()
+    b.entries.push(example_entry("action","notes.md","",["new"]))
+    b.entries[4].kind = "next"
+    b.entries.push(example_entry("seen","notes.md","",[]))
+    b.entries[5].kind = "failure"
+    let files: Map<str,Fingerprint> = Map.new()
+    files.insert("notes.md",Fingerprint { path:"notes.md",prior:"",current:b.entries[0].cites[0].sha256.clone(),lines:2 })
+    let current = recall(b,timeline(b)?,files,"resume","")?
+    let t = edited_pair()
+    t.project = b.project.clone()
+    let start = empty_index(t.project,t.root)
+    let prior = advance(start,make_layer(start,t,1)?,t.paths[0].digest)?
+    let initial = handoff_record(Observed { index:prior.clone() },.Some(current.clone()))?
+    assert initial.results.len() == 6 && initial.results[0].id == "workspace"
+    assert initial.omitted.contains("old")
+    assert !std.json.encode(initial).contains("Decision action")
+    assert initial.results[1].status == "review"
+    let edited = t.clone()
+    edited.paths[0].digest = t.paths[1].digest.clone()
+    let latest = advance(prior,make_layer(prior,edited,2)?,t.paths[1].digest)?
+    let res = handoff_record(Observed { index:latest.clone() },.Some(current.clone()))?
+    assert res.results.len() == 7 && res.results[6].id == "main.blood"
+    let solo = handoff_record(Observed { index:latest },.None)?
+    assert solo.results.len() == 2 && solo.trust.contains("No journal")
+    current.project = "other"
+    let mismatch: Option<Answer> = try handoff_record(Observed { index:prior },.Some(current))
+    assert mismatch.is_none()
+}

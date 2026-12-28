@@ -1,0 +1,12 @@
+Package {
+    name: "marrow_consumer"
+    version: "0.1.0"
+    entry: "marrow_consumer.main"
+    deps: [
+        Dep {
+            name: "marrow"
+            source: .Path { path: "../.." }
+            allow_ffi: true
+        }
+    ]
+}
