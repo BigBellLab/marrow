@@ -25,8 +25,10 @@ priv struct Notebook {
     map_view: bool = false
     map_mode: u64 = 0     // 0=Focus, 1=Galaxy, 2=Topology
     selected_sym: Option<u64> = .None
-    pan_x: i64 = 0
-    pan_y: i64 = 0
+    pan_x: f32 = 0.0
+    pan_y: f32 = 0.0
+    drag_base_x: f32 = 0.0
+    drag_base_y: f32 = 0.0
     zoom: i64 = 100
     focus_file: str = ""
     exploring: bool = false
@@ -150,7 +152,10 @@ priv enum UiMsg {
     SetMapMode(u64)
     ZoomDelta(i64)
     ResetView
-    Pan(i64, i64)
+    DragStart
+    DragMove(f32, f32)
+    DragCancel
+    PanStep(f32, f32)
     Recheck
     ToggleWatch
     AcceptSelected
@@ -246,6 +251,20 @@ priv fn reload_state(mut s: AppState, preserve_selection: bool)
     }
 }
 
+priv fn clamp_pan(mut v: Notebook) {
+    if v.map_mode == 1 {
+        // Galaxy bounds: keeps constellation always reachable in view
+        let lim_x = if v.zoom < 145 { 180.0f32 } else { 420.0f32 }
+        let lim_y = if v.zoom < 145 { 120.0f32 } else { 270.0f32 }
+        v.pan_x = std.f32.clamp(v.pan_x, -lim_x, lim_x)
+        v.pan_y = std.f32.clamp(v.pan_y, -lim_y, lim_y)
+    } else if v.map_mode == 2 {
+        // 4-Tier Topology bounds
+        v.pan_x = std.f32.clamp(v.pan_x, -640.0, 120.0)
+        v.pan_y = std.f32.clamp(v.pan_y, -920.0, 80.0)
+    }
+}
+
 priv fn apply_msg(mut s: AppState, move msg: UiMsg)
     needs { FileReader, Watcher, Folder, IndexDisk, std.sys.Fs } {
     s.v.notice = ""
@@ -271,12 +290,7 @@ priv fn apply_msg(mut s: AppState, move msg: UiMsg)
         }
         .SubTab(tab) => {
             s.v.focus_file = ""
-            if s.v.map_view {
-                if tab <= 2 { s.v.mode = 0; s.v.map_mode = tab; s.v.zoom = 100; s.v.pan_x = 0; s.v.pan_y = 0 }
-                else { s.v.mode = 1 }
-                reload_state(mut s,true)
-                return
-            }
+            if s.v.map_view { return }
             if s.v.exploring && s.v.mode == 0 && !s.v.rows.is_empty() {
                 s.workspace.pivot = s.book.results[s.v.rows[s.v.selected]].id.clone()
                 s.v.pivot = s.workspace.pivot.clone()
@@ -309,9 +323,10 @@ priv fn apply_msg(mut s: AppState, move msg: UiMsg)
                         break
                     }
                 }
-                s.v.zoom = 270
-                s.v.pan_x = -n.gx.to_i64()
-                s.v.pan_y = -n.gy.to_i64()
+                s.v.zoom = 260
+                s.v.pan_x = -n.gx
+                s.v.pan_y = -n.gy
+                clamp_pan(mut s.v)
             }
         }
         .SelectGalaxySym(sat_idx) => {
@@ -347,12 +362,12 @@ priv fn apply_msg(mut s: AppState, move msg: UiMsg)
         .CycleMapMode => {
             s.v.map_mode = (s.v.map_mode + 1) % 3
             s.v.selected_sym = .None
-            s.v.zoom = 100; s.v.pan_x = 0; s.v.pan_y = 0
+            s.v.zoom = 100; s.v.pan_x = 0.0; s.v.pan_y = 0.0
         }
         .SetMapMode(mode_id) => {
             s.v.map_mode = mode_id % 3
             s.v.selected_sym = .None
-            s.v.zoom = 100; s.v.pan_x = 0; s.v.pan_y = 0
+            s.v.zoom = 100; s.v.pan_x = 0.0; s.v.pan_y = 0.0
             if !s.v.map_view || s.v.mode != 0 {
                 s.v.map_view = true
                 s.workspace.map_view = true
@@ -365,18 +380,40 @@ priv fn apply_msg(mut s: AppState, move msg: UiMsg)
             }
         }
         .ZoomDelta(dz) => {
-            s.v.zoom = std.num.clamp(s.v.zoom + dz,45i64,520i64)
-            if s.v.zoom < 145 { s.v.selected_sym = .None }
+            if s.v.map_mode == 2 {
+                s.v.zoom = std.num.clamp(s.v.zoom + dz, 65i64, 175i64)
+            } else {
+                s.v.zoom = std.num.clamp(s.v.zoom + dz, 70i64, 480i64)
+                if s.v.zoom < 145 { s.v.selected_sym = .None }
+            }
+            clamp_pan(mut s.v)
         }
         .ResetView => {
             s.v.selected_sym = .None
             s.v.zoom = 100
-            s.v.pan_x = 0
-            s.v.pan_y = 0
+            s.v.pan_x = 0.0
+            s.v.pan_y = 0.0
         }
-        .Pan(dx, dy) => {
-            s.v.pan_x += (dx * 100) / std.num.max(50i64,s.v.zoom)
-            s.v.pan_y += (dy * 100) / std.num.max(50i64,s.v.zoom)
+        .DragStart => {
+            s.v.drag_base_x = s.v.pan_x
+            s.v.drag_base_y = s.v.pan_y
+        }
+        .DragMove(dx, dy) => {
+            let zf = std.f32.max(0.5, s.v.zoom.to_f32() / 100.0)
+            s.v.pan_x = s.v.drag_base_x + (dx / zf)
+            s.v.pan_y = s.v.drag_base_y + (dy / zf)
+            clamp_pan(mut s.v)
+        }
+        .DragCancel => {
+            s.v.pan_x = s.v.drag_base_x
+            s.v.pan_y = s.v.drag_base_y
+            clamp_pan(mut s.v)
+        }
+        .PanStep(dx, dy) => {
+            let zf = std.f32.max(0.5, s.v.zoom.to_f32() / 100.0)
+            s.v.pan_x += dx / zf
+            s.v.pan_y += dy / zf
+            clamp_pan(mut s.v)
         }
         .Recheck => {
             s.monitor.sweep = true
@@ -598,14 +635,12 @@ priv fn draw_rail(s: AppState, mut v: ui.View<UiMsg>) {
     let foot_st = v.style(ui.Style { color: .Some(c_stone()), font: tab_font(10.5) })
     let notice_st = v.style(ui.Style { color: .Some(c_crimson_hot()), font: mono_font(10.5, true) })
 
-    let sub_labels = if s.v.map_view { ["FOCUS", "GALAXY", "TOPOLOGY", "DASH"] }
-        else if s.v.inbox_view { ["PENDING", "AUDIT", "FACTS", "SESSIONS"] }
+    let has_subtabs = !s.v.map_view
+    let sub_labels = if s.v.inbox_view { ["PENDING", "AUDIT", "FACTS", "SESSIONS"] }
         else if s.v.exploring { ["SYMBOLS", "CALLS", "CALLERS", "TESTS"] }
         else if s.v.inventory { ["OVERVIEW", "CHANGES", "FILES", "GAPS"] }
         else { ["CURRENT", "HISTORY", "REVIEW", "RULES"] }
-    let active_sub = if s.v.map_view {
-        if s.v.mode == 0 { s.v.map_mode } else { 3u64 }
-    } else { s.v.mode }
+    let active_sub = s.v.mode
 
     v.col("rail", ui.Box { w: .Fixed { pt: 304.0 }, h: .Fill, style: rail_st }) { mut v =>
         // Search box
@@ -614,24 +649,36 @@ priv fn draw_rail(s: AppState, mut v: ui.View<UiMsg>) {
                 w: .Fill, h: .Fixed { pt: 32.0 }, style: search_st,
             }, |move text| -> UiMsg { UiMsg.Search(move text) })
         }
-        // Sub-tabs with 2px crimson active rule
-        v.row("subtabs", ui.Box {
-            w: .Fill, h: .Fixed { pt: 32.0 },
-            pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0 },
-        }) { mut v =>
-            for ti in 0u64..4u64 {
-                let is_on = ti == active_sub
-                let t_st = v.style(ui.Style {
-                    color: .Some(if is_on { c_bone() } else { c_stone() }),
-                    hover_color: .Some(c_bone()),
-                    font: mono_font(10.0, is_on),
-                })
-                let b_st = v.style(ui.Style { bg: .Some(if is_on { c_crimson() } else { c_rule() }) })
-                v.col_at("st", ti, ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
-                    v.on_click(UiMsg.SubTab(ti))
-                    v.text("l", sub_labels[ti], t_st)
-                    v.rect("u", ui.Box { w: .Fill, h: .Fixed { pt: if is_on { 2.0 } else { 1.0 } }, style: b_st })
+        if has_subtabs {
+            // View-specific sub-filters (Inbox / Notes / Code / Files ONLY — zero duplicate nav!)
+            v.row("subtabs", ui.Box {
+                w: .Fill, h: .Fixed { pt: 32.0 },
+                pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0 },
+            }) { mut v =>
+                for ti in 0u64..4u64 {
+                    let is_on = ti == active_sub
+                    let t_st = v.style(ui.Style {
+                        color: .Some(if is_on { c_bone() } else { c_stone() }),
+                        hover_color: .Some(c_bone()),
+                        font: mono_font(10.0, is_on),
+                    })
+                    let b_st = v.style(ui.Style { bg: .Some(if is_on { c_crimson() } else { c_rule() }) })
+                    v.col_at("st", ti, ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                        v.on_click(UiMsg.SubTab(ti))
+                        v.text("l", sub_labels[ti], t_st)
+                        v.rect("u", ui.Box { w: .Fill, h: .Fixed { pt: if is_on { 2.0 } else { 1.0 } }, style: b_st })
+                    }
                 }
+            }
+        } else {
+            // Single clean section header on MAP / TIMELINE (map mode switcher lives ONLY in the stage HUD!)
+            let hdr_txt = if s.v.mode == 2 { "TIMELINE EVENTS  ·  ${s.v.rows.len()}" } else { "CAPABILITIES  ·  ${s.v.rows.len()}" }
+            let hdr_st = v.style(ui.Style { color: .Some(c_stone()), font: mono_font(10.0, true) })
+            v.col("rail-hdr", ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, justify: .SpaceBetween }) { mut v =>
+                v.row("rh-in", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: 14.0, top: 0.0, right: 14.0, bottom: 0.0 } }) { mut v =>
+                    v.text("ht", hdr_txt, hdr_st)
+                }
+                v.rect("rh-r", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
             }
         }
         // Scrollable 1:1 accessible index list
@@ -723,11 +770,12 @@ priv fn draw_focus_map(s: AppState, mut v: ui.View<UiMsg>) {
         pad: ui.Insets { left: 10.0, top: 4.0, right: 10.0, bottom: 4.0 }, font: mono_font(10.5, true),
     })
 
-    // Stage geometry constants (clean 880 x 560 logical canvas)
-    let cw = 880.0f32
-    let ch = 540.0f32
-    let cx = 440.0f32
-    let cy = 262.0f32
+    // Responsive stage geometry (dynamically adapts to window resize / maximize!)
+    let vp = v.vp()
+    let cw = std.f32.max(660.0, vp.w - 306.0)
+    let ch = std.f32.max(400.0, vp.h - 140.0)
+    let cx = cw * 0.5
+    let cy = ch * 0.5
     let card_w = 236.0f32
     let card_h = 112.0f32
     let side_w = 196.0f32
@@ -788,8 +836,8 @@ priv fn draw_focus_map(s: AppState, mut v: ui.View<UiMsg>) {
 
                 // Subtle pinpoint stars across obsidian canvas
                 for si in 0u64..28u64 {
-                    let sx = ((si * 137u64 + 41u64) % 850u64).to_f32() + 14.0
-                    let sy = ((si * 97u64 + 29u64) % 510u64).to_f32() + 14.0
+                    let sx = 14.0 + (((si * 137u64 + 41u64) % 1000u64).to_f32() / 1000.0) * (cw - 28.0)
+                    let sy = 14.0 + (((si * 97u64 + 29u64) % 1000u64).to_f32() / 1000.0) * (ch - 28.0)
                     let scol = if si % 5 == 0 { col_rgb(0xDC1F3Au32, 0.55) } else { col_rgb(0xEFECE4u32, 0.35) }
                     ctx.ring(ui.canvas.Pt.new(sx, sy), 1.0, 0.0, 6.283185, 1.0, ui.canvas.StrokeStyle { width: 1.2, ink: scol })
                 }
@@ -994,11 +1042,12 @@ priv fn draw_galaxy_map(s: AppState, mut v: ui.View<UiMsg>) {
         }
     }
 
+    let vp = v.vp()
     let zf = s.v.zoom.to_f32() / 100.0
-    let px_f = s.v.pan_x.to_f32()
-    let py_f = s.v.pan_y.to_f32()
-    let cw = 900.0f32
-    let ch = 540.0f32
+    let px_f = s.v.pan_x
+    let py_f = s.v.pan_y
+    let cw = std.f32.max(660.0, vp.w - 306.0)
+    let ch = std.f32.max(400.0, vp.h - 140.0)
     let ox = cw * 0.5
     let oy = ch * 0.5
     let shattered = s.v.zoom >= 145
@@ -1054,8 +1103,12 @@ priv fn draw_galaxy_map(s: AppState, mut v: ui.View<UiMsg>) {
         let vp_st = v.style(ui.Style { bg: .Some(c_void()), clip_children: true })
         v.stack("gal-vp", ui.Box { w: .Fill, h: .Fill, style: vp_st }) { mut v =>
             v.on_drag(|ev| -> Option<UiMsg> {
-                if ev.kind is .Move { return .Some(UiMsg.Pan(ev.dx.to_i64(), ev.dy.to_i64())) }
-                .None
+                match ev.kind {
+                    .Start => .Some(UiMsg.DragStart),
+                    .Move => .Some(UiMsg.DragMove(ev.dx, ev.dy)),
+                    .Cancel => .Some(UiMsg.DragCancel),
+                    _ => .None,
+                }
             })
 
             // Ambient BLOOD/MARROW obsidian atmosphere: subtle rotating orbital reticles,
@@ -1085,8 +1138,8 @@ priv fn draw_galaxy_map(s: AppState, mut v: ui.View<UiMsg>) {
                 let dust_bone = ui.canvas.StrokeStyle { width: 1.2, ink: col_rgb(0xEFECE4u32, 0.15) }
                 let dust_crim = ui.canvas.StrokeStyle { width: 1.3, ink: col_rgb(0xDC1F3Au32, 0.24) }
                 for k in 0u64..34u64 {
-                    let sx = 28.0 + ((k * 173 + 41) % 844).to_f32()
-                    let sy = 22.0 + ((k * 107 + 29) % 496).to_f32()
+                    let sx = 24.0 + (((k * 173 + 41) % 1000).to_f32() / 1000.0) * (cw - 48.0)
+                    let sy = 20.0 + (((k * 107 + 29) % 1000).to_f32() / 1000.0) * (ch - 40.0)
                     let st = if k % 7 == 0 { dust_crim } else { dust_bone }
                     ctx.ring(ui.canvas.Pt.new(sx, sy), 0.6, 0.0, 6.283185, 1.0, st)
                 }
@@ -1488,8 +1541,8 @@ priv fn draw_galaxy_map(s: AppState, mut v: ui.View<UiMsg>) {
         v.on_input(|move ev| -> ui.Reply<UiMsg> {
             match move ev.kind {
                 .Wheel { dy, .. } => {
-                    if dy < 0.0 { return .Send(UiMsg.ZoomDelta(28)) }
-                    if dy > 0.0 { return .Send(UiMsg.ZoomDelta(-28)) }
+                    if dy < 0.0 { return .Send(UiMsg.ZoomDelta(16)) }
+                    if dy > 0.0 { return .Send(UiMsg.ZoomDelta(-16)) }
                     .Take
                 }
                 _ => .Pass,
@@ -1541,13 +1594,15 @@ priv fn draw_topology_map(s: AppState, mut v: ui.View<UiMsg>) {
         if e.from == sel_idx { connected_out.insert(e.to) }
     }
 
+    let vp = v.vp()
     let zf = s.v.zoom.to_f32() / 100.0
-    let px_f = s.v.pan_x.to_f32()
-    let py_f = s.v.pan_y.to_f32()
-    let cw = 900.0f32
-    let ch = 540.0f32
+    let px_f = s.v.pan_x
+    let py_f = s.v.pan_y
+    let cw = std.f32.max(660.0, vp.w - 306.0)
+    let ch = std.f32.max(400.0, vp.h - 140.0)
+    let compact = s.v.zoom < 85
     let nw = 186.0f32 * zf
-    let nh = 54.0f32 * zf
+    let nh = std.f32.max(26.0, 54.0f32 * zf)
 
     let hud_st = v.style(ui.Style { bg: .Some(c_void()), pad: ui.Insets { left: 18.0, top: 0.0, right: 18.0, bottom: 0.0 } })
     let rule_st = v.style(ui.Style { bg: .Some(c_rule()) })
@@ -1587,8 +1642,12 @@ priv fn draw_topology_map(s: AppState, mut v: ui.View<UiMsg>) {
         let vp_st = v.style(ui.Style { bg: .Some(c_void()), clip_children: true })
         v.stack("topo-vp", ui.Box { w: .Fill, h: .Fill, style: vp_st }) { mut v =>
             v.on_drag(|ev| -> Option<UiMsg> {
-                if ev.kind is .Move { return .Some(UiMsg.Pan(ev.dx.to_i64(), ev.dy.to_i64())) }
-                .None
+                match ev.kind {
+                    .Start => .Some(UiMsg.DragStart),
+                    .Move => .Some(UiMsg.DragMove(ev.dx, ev.dy)),
+                    .Cancel => .Some(UiMsg.DragCancel),
+                    _ => .None,
+                }
             })
             v.canvas("topo-canvas", ui.Size { w: cw, h: ch }) { mut ctx, _time =>
                 // Vertical 1px architectural tier dividers
@@ -1648,36 +1707,42 @@ priv fn draw_topology_map(s: AppState, mut v: ui.View<UiMsg>) {
                 }
             }
 
-            // Tier Column Headers
+            // Tier Column Headers (scaled cleanly with zoom)
+            let th_pt = std.f32.clamp(10.5 * zf, 8.5, 13.0)
             for t in 0u64..4u64 {
                 let hx = ((24.0 + t.to_f32() * 236.0) + px_f) * zf
                 let hy = (18.0 + py_f) * zf
                 if hx > -160.0 && hx < cw && hy > -24.0 && hy < ch {
-                    let th_st = v.style(ui.Style { color: .Some(if t == 0 { c_amber() } else { c_stone() }), font: mono_font(10.5, true) })
+                    let th_st = v.style(ui.Style { color: .Some(if t == 0 { c_amber() } else { c_stone() }), font: mono_font(th_pt, true) })
                     v.col_at("thdr", t, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: hx, top: hy } }) { mut v =>
                         v.text("t", tier_label(t), th_st)
                     }
                 }
             }
 
-            // Interactive Capability Cards
+            // Interactive Capability Cards (zoom-scaled padding/fonts + clip_children + compact 1-line mode <85%)
+            let pad_x = std.f32.clamp(9.0 * zf, 5.0, 11.0)
+            let pad_y = std.f32.clamp(6.0 * zf, 3.0, 8.0)
+            let c_insets = ui.Insets { left: pad_x, top: pad_y, right: pad_x, bottom: pad_y }
             let st_sel = v.style(ui.Style {
                 bg: .Some(c_sel_bg()), border_w: 1.5, border: .Some(c_crimson_hot()),
-                corners: ui.CornerShape.Sharp, pad: ui.Insets { left: 9.0, top: 6.0, right: 8.0, bottom: 5.0 },
+                corners: ui.CornerShape.Sharp, pad: c_insets, clip_children: true,
             })
             let st_in = v.style(ui.Style {
                 bg: .Some(c_card()), hover_bg: .Some(c_hover()), border_w: 1.0, border: .Some(c_bone()),
-                corners: ui.CornerShape.Sharp, pad: ui.Insets { left: 9.0, top: 6.0, right: 8.0, bottom: 5.0 },
+                corners: ui.CornerShape.Sharp, pad: c_insets, clip_children: true,
             })
             let st_out = v.style(ui.Style {
                 bg: .Some(c_card()), hover_bg: .Some(c_sel_bg()), border_w: 1.0, border: .Some(c_crimson()),
-                corners: ui.CornerShape.Sharp, pad: ui.Insets { left: 9.0, top: 6.0, right: 8.0, bottom: 5.0 },
+                corners: ui.CornerShape.Sharp, pad: c_insets, clip_children: true,
             })
             let st_dim = v.style(ui.Style {
                 bg: .Some(col_rgb(0x111110u32, 0.92)), hover_bg: .Some(c_hover()), border_w: 1.0, border: .Some(c_rule()),
                 hover_border: .Some(c_stone()), corners: ui.CornerShape.Sharp,
-                pad: ui.Insets { left: 9.0, top: 6.0, right: 8.0, bottom: 5.0 },
+                pad: c_insets, clip_children: true,
             })
+            let cap_pt = std.f32.clamp(11.5 * zf, 8.5, 14.5)
+            let sub_pt = std.f32.clamp(9.5 * zf, 8.0, 12.0)
 
             for i in 0..m.nodes.len() {
                 let n = m.nodes[i]
@@ -1690,17 +1755,19 @@ priv fn draw_topology_map(s: AppState, mut v: ui.View<UiMsg>) {
                 let cst = if is_sel { st_sel } else if is_out { st_out } else if is_in { st_in } else { st_dim }
                 let cap_t = v.style(ui.Style {
                     color: .Some(if is_sel || is_in || is_out { c_bone() } else { c_stone() }),
-                    font: mono_font(if zf < 0.8 { 10.0 } else { 11.5 }, is_sel || is_in || is_out),
+                    font: mono_font(cap_pt, is_sel || is_in || is_out),
                 })
                 let sub_t = v.style(ui.Style {
                     color: .Some(if is_sel { c_crimson_hot() } else if is_out { c_crimson() } else if is_in { c_amber() } else { c_dim() }),
-                    font: tab_font(if zf < 0.8 { 9.0 } else { 10.0 }),
+                    font: tab_font(sub_pt),
                 })
                 v.col_at("tnode", i, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: sx, top: sy } }) { mut v =>
-                    v.col("c", ui.Box { w: .Fixed { pt: nw }, h: .Fixed { pt: nh }, gap: 2.0, style: cst }) { mut v =>
+                    v.col("c", ui.Box { w: .Fixed { pt: nw }, h: .Fixed { pt: nh }, gap: 2.0, justify: if compact { .Center } else { .Start }, style: cst }) { mut v =>
                         v.on_click(UiMsg.SelectCapNode(i))
                         v.text("name", n.capability, cap_t)
-                        v.text("meta", "${n.symbols} sym · ${n.incoming} in · ${n.outgoing} out", sub_t)
+                        if !compact {
+                            v.text("meta", "${n.symbols} sym · ${n.incoming} in · ${n.outgoing} out", sub_t)
+                        }
                     }
                 }
             }
@@ -1708,8 +1775,8 @@ priv fn draw_topology_map(s: AppState, mut v: ui.View<UiMsg>) {
         v.on_input(|move ev| -> ui.Reply<UiMsg> {
             match move ev.kind {
                 .Wheel { dy, .. } => {
-                    if dy < 0.0 { return .Send(UiMsg.ZoomDelta(12)) }
-                    if dy > 0.0 { return .Send(UiMsg.ZoomDelta(-12)) }
+                    if dy < 0.0 { return .Send(UiMsg.ZoomDelta(10)) }
+                    if dy > 0.0 { return .Send(UiMsg.ZoomDelta(-10)) }
                     .Take
                 }
                 _ => .Pass,
@@ -1739,12 +1806,12 @@ priv fn draw_topology_map(s: AppState, mut v: ui.View<UiMsg>) {
 // --- BLOOD-STYLE EDITORIAL DASHBOARD WITH GPU DIAGONAL HATCHED METRIC BARS ---
 priv fn draw_hatched_metric(mut v: ui.View<UiMsg>, key: str, label: str, metric: str, pct: u64, accent: ui.Color) {
     let clamped = std.num.min(100u64,pct)
+    let bw = std.f32.clamp(v.vp().w - 500.0, 340.0, 680.0)
     let lbl_st = v.style(ui.Style { color: .Some(c_bone_mid()), font: mono_font(11.5, false) })
     let val_st = v.style(ui.Style { color: .Some(accent), font: tab_font(12.0) })
     v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: 14.0, align: .Center }) { mut v =>
         v.col("lbox", ui.Box { w: .Fixed { pt: 210.0 }, h: .Hug }) { mut v => v.text("l", label, lbl_st) }
-        v.canvas("bar", ui.Size { w: 420.0, h: 16.0 }) { mut ctx, _t =>
-            let bw = 420.0f32
+        v.canvas("bar", ui.Size { w: bw, h: 16.0 }) { mut ctx, _t =>
             let bh = 16.0f32
             let fill_x = bw * (clamped.to_f32() / 100.0)
             // Diagonal hatched track (45-degree strokes like blood-lang.org benchmark bars)
@@ -1967,8 +2034,8 @@ priv fn draw_app(s: AppState, mut v: ui.View<UiMsg>) {
     v.key(ui.KeyIn.Char { ch: 61u32 }, no_mod, UiMsg.ZoomDelta(20))    // '='
     v.key(ui.KeyIn.Char { ch: 45u32 }, no_mod, UiMsg.ZoomDelta(-20))   // '-'
     v.key(ui.KeyIn.Char { ch: 48u32 }, no_mod, UiMsg.ResetView)        // '0'
-    v.key(ui.KeyIn.Left, no_mod, UiMsg.Pan(60, 0))
-    v.key(ui.KeyIn.Right, no_mod, UiMsg.Pan(-60, 0))
+    v.key(ui.KeyIn.Left, no_mod, UiMsg.PanStep(60.0, 0.0))
+    v.key(ui.KeyIn.Right, no_mod, UiMsg.PanStep(-60.0, 0.0))
     v.key(ui.KeyIn.Char { ch: 114u32 }, ctrl, UiMsg.Recheck)           // Ctrl R
     v.key(ui.KeyIn.Char { ch: 112u32 }, ctrl, UiMsg.ToggleWatch)       // Ctrl P
     v.key(ui.KeyIn.Char { ch: 97u32 }, ctrl, UiMsg.AcceptSelected)     // Ctrl A
@@ -1983,17 +2050,20 @@ priv fn draw_app(s: AppState, mut v: ui.View<UiMsg>) {
     v.key(ui.KeyIn.Char { ch: 56u32 }, ctrl, UiMsg.Nav(3))             // Ctrl 8 Inbox
     v.key(ui.KeyIn.Char { ch: 57u32 }, ctrl, UiMsg.Nav(0))             // Ctrl 9 Map
 
+    let is_dash = s.v.map_view && s.v.mode == 1
     v.col("marrow-root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
         draw_topbar(s, mut v)
         v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            draw_rail(s, mut v)
-            v.rect("rail-rule", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: rule_st })
+            if !is_dash {
+                draw_rail(s, mut v)
+                v.rect("rail-rule", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: rule_st })
+            }
             v.col("main-stage", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                 if s.v.map_view && s.v.mode == 0 {
                     if s.v.map_mode == 0 { draw_focus_map(s, mut v) }
                     else if s.v.map_mode == 1 { draw_galaxy_map(s, mut v) }
                     else { draw_topology_map(s, mut v) }
-                } else if s.v.map_view && s.v.mode == 1 {
+                } else if is_dash {
                     draw_dashboard_view(s, mut v)
                 } else {
                     draw_detail_view(s, mut v)
@@ -2041,8 +2111,9 @@ pub fn notebook(project: LocalProject) -> bool
         for ni in 0..state.workspace.arch_map.nodes.len() {
             if state.workspace.arch_map.nodes[ni].id == want {
                 owner_idx = ni
-                state.v.pan_x = -state.workspace.arch_map.nodes[ni].gx.to_i64()
-                state.v.pan_y = -state.workspace.arch_map.nodes[ni].gy.to_i64()
+                state.v.pan_x = -state.workspace.arch_map.nodes[ni].gx
+                state.v.pan_y = -state.workspace.arch_map.nodes[ni].gy
+                clamp_pan(mut state.v)
                 break
             }
         }
