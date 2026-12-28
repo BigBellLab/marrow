@@ -80,6 +80,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          if (Test-Path 'C:\Program Files\LLVM\bin') { $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH" }
           $ver = $env:GITHUB_REF_NAME.TrimStart('v')
           $stage = "release-stage\marrow-$ver-${{ matrix.target }}"
           New-Item -ItemType Directory -Force -Path $stage, release-artifacts | Out-Null

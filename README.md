@@ -181,11 +181,11 @@ Package {
 
 ## Platform Support (`v0.1.0`)
 
-| Platform | CLI & Code Graph | MCP Server | Crash-Safe Storage & OS SHA-256 | Native GPU Desktop UI (`marrow view`) |
+| Platform | CLI, Hooks & MCP | Crash-Safe Storage & OS SHA-256 | Native GPU Desktop UI (`marrow view`) | Verification Status |
 |---|---|---|---|---|
-| **Windows x64** | Full | Full | Win32 `CreateFileW` + `BCrypt` | **BLOOD `pkg/ui` (Direct3D 12)** |
-| **macOS arm64** | Full | Full | POSIX `openat(O_NOFOLLOW)` + `CommonCrypto` | **BLOOD `pkg/ui` (Metal)** |
-| **Linux x86_64 / arm64** | Full | Full | POSIX `openat(O_NOFOLLOW)` + `OpenSSL EVP` | **BLOOD `pkg/ui` (Vulkan / Wayland / X11)** |
+| **Windows x64** | Full + OS folder watch | Win32 `CreateFileW` + `BCrypt` | **BLOOD `pkg/ui` (Direct3D 12)** | Locally build/test/GPU-screenshot verified |
+| **macOS arm64** | Full + `post-edit` auto-refresh / `Ctrl+R` | POSIX `openat(O_NOFOLLOW)` + `CommonCrypto` | **BLOOD `pkg/ui` (Metal)** | Verified via GitHub Actions `macos-15` CI |
+| **Linux x86_64** | Full + `post-edit` auto-refresh / `Ctrl+R` | POSIX `openat(O_NOFOLLOW)` + `OpenSSL EVP` | **BLOOD `pkg/ui` (Vulkan / Wayland / X11)** | Verified via GitHub Actions `ubuntu-latest` CI |
 
 ---
 

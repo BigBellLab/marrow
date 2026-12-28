@@ -2,6 +2,8 @@
 // Uses openat(O_NOFOLLOW) step-by-step to prevent symlink traversal, flock for single-writer locks,
 // statvfs for bounded storage, and audited system SHA-256 (CommonCrypto on macOS, OpenSSL EVP on Linux).
 #define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE
+#define _DARWIN_C_SOURCE
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -69,16 +71,33 @@ uint64_t mrw_cwd(uint8_t *out, size_t cap) {
 static int open_nofollow_walk(const uint8_t *path, size_t n, int want_dir, char *out_clean) {
     if (!n || n >= PATH_MAX || path[0] != '/' || memchr(path, 0, n)) return -1;
     char copy[PATH_MAX];
+    size_t copy_len = n;
+#ifdef __APPLE__
+    // macOS maps /var -> /private/var and /tmp -> /private/tmp via root system symlinks.
+    // Canonicalize only those two OS-owned root aliases before enforcing strict O_NOFOLLOW!
+    if ((n == 4 && memcmp(path, "/var", 4) == 0) || (n > 4 && memcmp(path, "/var/", 5) == 0) ||
+        (n == 4 && memcmp(path, "/tmp", 4) == 0) || (n > 4 && memcmp(path, "/tmp/", 5) == 0)) {
+        if (n + 8 >= PATH_MAX) return -1;
+        memcpy(copy, "/private", 8);
+        memcpy(copy + 8, path, n);
+        copy_len = n + 8;
+        copy[copy_len] = 0;
+    } else {
+        memcpy(copy, path, n);
+        copy[n] = 0;
+    }
+#else
     memcpy(copy, path, n);
     copy[n] = 0;
+#endif
     int cur = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (cur < 0) return -1;
     size_t i = 1;
-    while (i < n) {
-        while (i < n && copy[i] == '/') i++;
-        if (i >= n) break;
+    while (i < copy_len) {
+        while (i < copy_len && copy[i] == '/') i++;
+        if (i >= copy_len) break;
         size_t start = i;
-        while (i < n && copy[i] != '/') i++;
+        while (i < copy_len && copy[i] != '/') i++;
         size_t seg_len = i - start;
         if (!seg_len || (seg_len == 1 && copy[start] == '.') ||
             (seg_len == 2 && copy[start] == '.' && copy[start + 1] == '.')) {
@@ -89,7 +108,7 @@ static int open_nofollow_walk(const uint8_t *path, size_t n, int want_dir, char 
         if (seg_len > NAME_MAX) { close(cur); return -1; }
         memcpy(seg, copy + start, seg_len);
         seg[seg_len] = 0;
-        int is_last = (i >= n);
+        int is_last = (i >= copy_len);
         int flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC;
         if (!is_last || want_dir) flags |= O_DIRECTORY;
         int next = openat(cur, seg, flags);
@@ -97,7 +116,7 @@ static int open_nofollow_walk(const uint8_t *path, size_t n, int want_dir, char 
         if (next < 0) return -1;
         cur = next;
     }
-    if (out_clean) memcpy(out_clean, copy, n + 1);
+    if (out_clean) memcpy(out_clean, copy, copy_len + 1);
     return cur;
 }
 
@@ -232,6 +251,7 @@ int32_t mrw_append(uint64_t pin, uint64_t owner, uint64_t sequence,
     if (dupfd < 0) return -2;
     DIR *dir = fdopendir(dupfd);
     if (!dir) { close(dupfd); return -2; }
+    rewinddir(dir);
     uint64_t left = cap - need;
     struct dirent *ent;
     while ((ent = readdir(dir)) != NULL) {
@@ -267,7 +287,3 @@ int32_t mrw_append(uint64_t pin, uint64_t owner, uint64_t sequence,
     fsync(d->fd);
     return 1;
 }
-
-uint64_t mrw_subscribe(const uint8_t *path, size_t n) { (void)path; (void)n; return 0; }
-int32_t mrw_changed(uint64_t token) { (void)token; return 0; }
-void mrw_unsubscribe(uint64_t token) { (void)token; }

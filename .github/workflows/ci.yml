@@ -77,28 +77,35 @@ jobs:
         if: runner.os == 'Windows'
         run: |
           $ErrorActionPreference = 'Stop'
+          if (Test-Path 'C:\Program Files\LLVM\bin') { $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH" }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           blood build marrow.cli.main --release -o dist\marrow.exe
           blood build marrow_consumer.main --release -o dist\marrow-consumer.exe
           .\dist\marrow.exe --version
 
-      - name: End-to-end init + brief + owner-check + pack smoke test (Unix)
+      - name: End-to-end init + brief + owner-check + pack + hooks + setup smoke test (Unix)
         shell: bash
         if: runner.os != 'Windows'
         run: |
           set -euo pipefail
-          export MARROW_HOME="$(mktemp -d)/marrow-ci"
+          TMP_BASE="$(mktemp -d)"
+          export MARROW_HOME="$TMP_BASE/marrow-ci"
           ./dist/marrow init
           ./dist/marrow brief | grep -q '"project":"marrow"'
           ./dist/marrow owner-check new_owners.blood | grep -q '"duplicate-warning"'
           ./dist/marrow pack "fix record reversal" | grep -q '"savings_percent"'
+          ./dist/marrow setup all --home "$TMP_BASE/fake-home" --apply | grep -q '"applied":true'
+          echo "{\"cwd\":\"$(pwd)\"}" | ./dist/marrow hook session-start --client claude | grep -q 'SessionStart'
+          echo "{\"cwd\":\"$(pwd)\",\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"$(pwd)/new_owners.blood\"}}" | ./dist/marrow hook pre-write --client claude | grep -q 'owners.blood'
 
-      - name: End-to-end init + brief + owner-check + pack smoke test (Windows)
+      - name: End-to-end init + brief + owner-check + pack + hooks + setup smoke test (Windows)
         shell: pwsh
         if: runner.os == 'Windows'
         run: |
           $ErrorActionPreference = 'Stop'
-          $env:MARROW_HOME = Join-Path $env:RUNNER_TEMP "marrow-ci"
+          $tmpBase = Join-Path $env:RUNNER_TEMP "marrow-ci-run"
+          New-Item -ItemType Directory -Force -Path "$tmpBase\fake-home" | Out-Null
+          $env:MARROW_HOME = Join-Path $tmpBase "marrow-ci"
           .\dist\marrow.exe init | Out-Null
           $brief = .\dist\marrow.exe brief
           if ($brief -notmatch '"project":"marrow"') { throw "brief failed" }
@@ -106,3 +113,10 @@ jobs:
           if ($chk -notmatch 'duplicate-warning') { throw "owner-check failed" }
           $pack = .\dist\marrow.exe pack "fix record reversal"
           if ($pack -notmatch 'savings_percent') { throw "pack failed" }
+          $setup = .\dist\marrow.exe setup all --home "$tmpBase\fake-home" --apply
+          if ($setup -notmatch '"applied":true') { throw "setup failed" }
+          $cwd = (Get-Location).Path -replace '\\','/'
+          $ss = "{`"cwd`":`"$cwd`"}" | .\dist\marrow.exe hook session-start --client claude
+          if ($ss -notmatch 'SessionStart') { throw "hook session-start failed" }
+          $pw = "{`"cwd`":`"$cwd`",`"tool_name`":`"Write`",`"tool_input`":{`"file_path`":`"$cwd/new_owners.blood`"}}" | .\dist\marrow.exe hook pre-write --client claude
+          if ($pw -notmatch 'owners\.blood') { throw "hook pre-write failed" }
