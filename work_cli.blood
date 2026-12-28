@@ -37,7 +37,7 @@ priv fn work_command(a: Vec<str>) -> str
         }
     }
     if n >= 8 && a[n-2] == "--start" {
-        if !one_of(a[n-1],["notes","files","code","inbox","map","topology","dashboard","timeline"]) { fail Problem.BadHeader }
+        if !one_of(a[n-1],["notes","files","code","inbox","map","galaxy","galaxy-shatter","galaxy-symbol","topology","dashboard","timeline"]) { fail Problem.BadHeader }
         project.start_view = a[n-1].clone()
         n -= 2
     }

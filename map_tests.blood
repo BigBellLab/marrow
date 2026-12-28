@@ -26,4 +26,8 @@ test "architecture map builds capability nodes, directed call edges, hit-testing
     assert m.nodes[rpc_idx].tier == 3 && m.nodes[rec_idx].tier == 1
     let fg = focus_neighbors(m,rec_idx)
     assert fg.callers.len() == 1 && fg.callers[0].node_idx == rpc_idx && fg.callees.is_empty()
+    // Verify force-directed Galaxy coordinates, shattered symbol moons, and symbol-to-symbol edges
+    assert m.satellites.len() >= 2 && m.sym_edges.len() >= 1
+    assert m.nodes[0].gr >= 3.0 && m.nodes[1].gr >= 3.0
+    assert m.nodes[0].gx != m.nodes[1].gx || m.nodes[0].gy != m.nodes[1].gy
 }

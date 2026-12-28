@@ -174,5 +174,5 @@ Run commands directly inside any initialized repository, or target another proje
 | Submit decision proposal | `marrow propose <actor>` (JSON stdin) | `marrow_propose_v1` |
 | Review / reverse (human) | `marrow accept\|reject\|reverse-preview\|reverse` | *(CLI / Desktop UI)* |
 | Portable export / verify / import | `marrow export [topics]` / `marrow import-check` / `marrow import` | *(CLI)* |
-| Open Native GPU Desktop UI | `marrow view [map\|topology\|notes\|inbox\|dashboard\|timeline\|code\|files]` | *(BLOOD `pkg/ui` GPU UI)* |
+| Open Native GPU Desktop UI | `marrow view [map\|galaxy\|topology\|notes\|inbox\|dashboard\|timeline\|code\|files]` | *(BLOOD `pkg/ui` GPU UI)* |
 | Zero-discovery pinned read | `marrow connect <profile> <sha256> [mode [q]]` | *(CLI)* |

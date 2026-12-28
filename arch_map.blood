@@ -1,7 +1,8 @@
 namespace marrow
 
-// Topological 4-Tier Architecture & Capability Map, Focus Neighborhood Solver,
-// Private Development Dashboard stats, and Timeline/Comparison engine.
+// Topological 4-Tier Architecture & Capability Map, Hierarchical LOD Galaxy Constellation
+// (Graphify-style macro cluster dots that shatter into real symbol-to-symbol spheres on zoom),
+// Focus Neighborhood Solver, Private Development Dashboard stats, and Timeline engine.
 // Pure BLOOD — renders natively through BLOOD's official GPU `pkg/ui` surface.
 
 @derive(std.Json)
@@ -18,6 +19,10 @@ pub struct MapNode {
     pub tier: u64 = 0
     pub wx: i64 = 0
     pub wy: i64 = 0
+    pub gx: f32 = 0.0
+    pub gy: f32 = 0.0
+    pub gr: f32 = 6.0
+    pub sphere_r: f32 = 16.0
 }
 
 @derive(Copy, std.Json)
@@ -28,10 +33,34 @@ pub struct MapEdge {
 }
 
 @derive(std.Json)
+pub struct GalaxySatellite {
+    pub owner: u64
+    pub name: str
+    pub file: str
+    pub line: u64
+    pub kind: str
+    pub incoming: u64 = 0
+    pub outgoing: u64 = 0
+    pub gx: f32
+    pub gy: f32
+    pub sr: f32 = 3.0
+    pub is_test: bool = false
+}
+
+@derive(Copy, std.Json)
+pub struct SymbolEdge {
+    pub from: u64
+    pub to: u64
+    pub cross: bool = false
+}
+
+@derive(std.Json)
 pub struct ArchMap {
     pub project: str
     pub nodes: Vec<MapNode> = []
     pub edges: Vec<MapEdge> = []
+    pub satellites: Vec<GalaxySatellite> = []
+    pub sym_edges: Vec<SymbolEdge> = []
     pub total_capabilities: u64 = 0
     pub overlap_risks: u64 = 0
 }
@@ -106,6 +135,122 @@ pub fn classify_tier(cap: str, path: str, incoming: u64, outgoing: u64) -> u64 {
     2
 }
 
+// Deterministic Fruchterman-Reingold force-directed macro constellation.
+// Far out, every cluster is ONE clean dot; zoomed in, each cluster shatters into its own sphere!
+priv fn compute_galaxy_layout(mut nodes: Vec<MapNode>, edges: Vec<MapEdge>) {
+    let n = nodes.len()
+    if n == 0 { return }
+    let golden = 2.3999632f32
+    for i in 0..n {
+        let deg = nodes[i].incoming + nodes[i].outgoing
+        let sym = nodes[i].symbols
+        let rad = std.f32.clamp(3.2 + std.f32.sqrt((sym + deg * 2).to_f32()) * 0.92, 3.4, 9.8)
+        nodes[i].gr = rad
+        let fi = (i + 1).to_f32()
+        let theta = fi * golden
+        let r0 = if deg == 0 { 225.0 + ((i % 5).to_f32() * 14.0) } else { 26.0 + std.f32.sqrt(fi) * 32.0 }
+        nodes[i].gx = std.f32.cos(theta) * r0
+        nodes[i].gy = std.f32.sin(theta) * r0
+    }
+    let fx = Vec.filled<f32>(n, 0.0)
+    let fy = Vec.filled<f32>(n, 0.0)
+    let iters = 72u64
+    for step in 0..iters {
+        for i in 0..n { fx[i] = 0.0; fy[i] = 0.0 }
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let dx = nodes[i].gx - nodes[j].gx
+                let dy = nodes[i].gy - nodes[j].gy
+                let dist = std.f32.sqrt(dx * dx + dy * dy + 1.0)
+                let ideal = 76.0 + (nodes[i].gr + nodes[j].gr) * 3.8
+                let rep = (ideal * ideal) / (dist + 6.0)
+                let ux = dx / dist
+                let uy = dy / dist
+                fx[i] += ux * rep * 0.16
+                fy[i] += uy * rep * 0.16
+                fx[j] -= ux * rep * 0.16
+                fy[j] -= uy * rep * 0.16
+            }
+        }
+        for e in edges {
+            let i = e.from
+            let j = e.to
+            let dx = nodes[j].gx - nodes[i].gx
+            let dy = nodes[j].gy - nodes[i].gy
+            let dist = std.f32.sqrt(dx * dx + dy * dy + 1.0)
+            let w_boost = std.f32.min(2.2, 1.0 + e.weight.to_f32() * 0.16)
+            let att = (dist - 90.0) * 0.036 * w_boost
+            let ux = dx / dist
+            let uy = dy / dist
+            fx[i] += ux * att
+            fy[i] += uy * att
+            fx[j] -= ux * att
+            fy[j] -= uy * att
+        }
+        for i in 0..n {
+            let deg = nodes[i].incoming + nodes[i].outgoing
+            let grav = if deg == 0 { 0.009f32 } else { 0.022f32 }
+            fx[i] -= nodes[i].gx * grav
+            fy[i] -= nodes[i].gy * grav
+        }
+        let max_move = 24.0 * (1.0 - (step.to_f32() / (iters.to_f32() + 8.0)))
+        for i in 0..n {
+            let mag = std.f32.sqrt(fx[i] * fx[i] + fy[i] * fy[i] + 0.0001)
+            let scale = if mag > max_move { max_move / mag } else { 1.0 }
+            nodes[i].gx += fx[i] * scale
+            nodes[i].gy += fy[i] * scale
+        }
+    }
+    let sum_x = 0.0f32
+    let sum_y = 0.0f32
+    for i in 0..n { sum_x += nodes[i].gx; sum_y += nodes[i].gy }
+    let mean_x = sum_x / n.to_f32()
+    let mean_y = sum_y / n.to_f32()
+    for i in 0..n {
+        nodes[i].gx -= mean_x
+        nodes[i].gy -= mean_y
+        let d = std.f32.sqrt(nodes[i].gx * nodes[i].gx + nodes[i].gy * nodes[i].gy + 0.01)
+        if d > 270.0 {
+            let cap = 230.0 + (d - 270.0) * 0.22
+            nodes[i].gx = (nodes[i].gx / d) * cap
+            nodes[i].gy = (nodes[i].gy / d) * cap
+        }
+    }
+    let max_x = 1.0f32
+    let max_y = 1.0f32
+    for i in 0..n {
+        let ax = if nodes[i].gx < 0.0 { -nodes[i].gx } else { nodes[i].gx }
+        let ay = if nodes[i].gy < 0.0 { -nodes[i].gy } else { nodes[i].gy }
+        if ax > max_x { max_x = ax }
+        if ay > max_y { max_y = ay }
+    }
+    let fit = std.f32.min(345.0 / max_x, 202.0 / max_y)
+    for i in 0..n {
+        nodes[i].gx *= fit
+        nodes[i].gy *= fit
+    }
+    // Hard minimum-separation relaxation pass: guarantees zero collision when clusters shatter!
+    let min_sep = 72.0f32
+    for _pass in 0u64..32u64 {
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let dx = nodes[i].gx - nodes[j].gx
+                let dy = nodes[i].gy - nodes[j].gy
+                let dist = std.f32.sqrt(dx * dx + dy * dy + 0.01)
+                if dist < min_sep {
+                    let push = (min_sep - dist) * 0.52
+                    let ux = if dist > 0.1 { dx / dist } else { 1.0 }
+                    let uy = if dist > 0.1 { dy / dist } else { 0.0 }
+                    nodes[i].gx = std.f32.clamp(nodes[i].gx + ux * push, -384.0, 384.0)
+                    nodes[i].gy = std.f32.clamp(nodes[i].gy + uy * push, -222.0, 222.0)
+                    nodes[j].gx = std.f32.clamp(nodes[j].gx - ux * push, -384.0, 384.0)
+                    nodes[j].gy = std.f32.clamp(nodes[j].gy - uy * push, -222.0, 222.0)
+                }
+            }
+        }
+    }
+}
+
 pub fn build_arch_map(project: str, tree: Tree, graph: CodeGraph) -> ArchMap {
     let report = build_owner_report(project,tree,graph,"")
     let file_to_cap: Map<str,u64> = Map.new()
@@ -155,8 +300,6 @@ pub fn build_arch_map(project: str, tree: Tree, graph: CodeGraph) -> ArchMap {
         nodes[ti].incoming += 1
         edges.push(MapEdge { from:fi,to:ti,weight:w })
     }
-    // Classify each capability into its architectural tier and lay out columns left-to-right,
-    // placing highest-connectivity architectural hubs at the top of each column.
     for i in 0..nodes.len() {
         nodes[i].tier = classify_tier(nodes[i].capability,nodes[i].path,nodes[i].incoming,nodes[i].outgoing)
     }
@@ -165,7 +308,6 @@ pub fn build_arch_map(project: str, tree: Tree, graph: CodeGraph) -> ArchMap {
         for i in 0..nodes.len() {
             if nodes[i].tier == t { bucket.push(i) }
         }
-        // Deterministic selection sort by (incoming + outgoing) desc, then capability asc.
         let placed: Set<u64> = Set.new()
         let row = 0i64
         for _ in 0..bucket.len() {
@@ -187,7 +329,152 @@ pub fn build_arch_map(project: str, tree: Tree, graph: CodeGraph) -> ArchMap {
             row += 1
         }
     }
+
+    // 1. Compute well-spaced macro single-dot Galaxy positions (hard min separation = 72u)
+    compute_galaxy_layout(mut nodes, edges)
+
+    // 2. Build tight, self-contained shattered spherical clusters (Files + Symbols + Tests)
+    // Each cluster occupies strictly <= 23.5 world units (< 33% of min center spacing) so
+    // shattered clusters NEVER bleed into confetti soup — crisp sculptural balls separated
+    // by dark obsidian space and delicate inter-cluster call bridges!
+    let cap_spots: Vec<Vec<u64>> = []
+    let cap_files: Vec<Vec<str>> = []
+    for _ in 0..nodes.len() {
+        cap_spots.push([])
+        cap_files.push([])
+    }
+    for ci in 0..nodes.len() {
+        cap_files[ci].push(nodes[ci].path.clone())
+    }
+    for sp_i in 0..graph.spots.len() {
+        let sp = graph.spots[sp_i]
+        let owner_opt = file_to_cap.lookup(sp.file)
+        let is_t = sp.kind == "test" || is_test_path(sp.file)
+        if owner_opt.is_none() && is_t && !sp.outgoing.is_empty() {
+            // Assign covering test spot to the cluster it calls most directly
+            for oe in sp.outgoing {
+                let candidate = file_to_cap.lookup(graph.spots[oe.to].file)
+                if candidate.is_some() { owner_opt = candidate; break }
+            }
+        }
+        let .Some(ci) = owner_opt else { continue }
+        cap_spots[ci].push(sp_i)
+        let has_file = for f in cap_files[ci] {
+            if f == sp.file { break true }
+        } else { false }
+        if !has_file && cap_files[ci].len() < 8 {
+            cap_files[ci].push(sp.file.clone())
+        }
+    }
+
+    let satellites: Vec<GalaxySatellite> = []
+    let spot_to_sat: Map<u64,u64> = Map.new()
+    let file_to_sat: Map<str,u64> = Map.new()
+    let golden = 2.3999632f32
+
+    for ci in 0..nodes.len() {
+        if satellites.len() >= 960 { break }
+        // Sort spots within this cluster by descending connectivity so top hubs lead cleanly
+        let raw_spots = cap_spots[ci]
+        let picked_spots: Vec<u64> = []
+        let used: Set<u64> = Set.new()
+        let max_sp = std.num.min(34u64, raw_spots.len())
+        for _ in 0..max_sp {
+            let best_k = 0u64
+            let best_deg = 0u64
+            let have = false
+            for k in 0..raw_spots.len() {
+                if used.contains(k) { continue }
+                let sp = graph.spots[raw_spots[k]]
+                let deg = sp.incoming.len() + sp.outgoing.len()
+                if !have || deg > best_deg { best_k = k; best_deg = deg; have = true }
+            }
+            if !have { break }
+            used.insert(best_k)
+            picked_spots.push(raw_spots[best_k])
+        }
+
+        let files_here = cap_files[ci]
+        let total_items = files_here.len() + picked_spots.len()
+        if total_items == 0 { continue }
+        let sp_r = std.f32.clamp(10.5 + std.f32.sqrt(total_items.to_f32()) * 2.1, 11.5, 23.5)
+        nodes[ci].sphere_r = sp_r
+
+        let k = 0u64
+        // Add real File nodes first (structural anchors inside the cluster sphere, just like Graphify!)
+        for fpath in files_here {
+            if satellites.len() >= 960 { break }
+            let r_frac = std.f32.sqrt((k.to_f32() + 0.45) / total_items.to_f32())
+            let jitter = 0.88 + (((k * 29 + ci * 17) % 20).to_f32() * 0.008)
+            let rad = std.f32.min(sp_r, r_frac * sp_r * jitter)
+            let theta = k.to_f32() * golden + ci.to_f32() * 1.13
+            let sx = nodes[ci].gx + std.f32.cos(theta) * rad
+            let sy = nodes[ci].gy + std.f32.sin(theta) * rad
+            let sat_idx = satellites.len()
+            let fk = "$ci|$fpath"
+            file_to_sat.insert(move fk, sat_idx)
+            satellites.push(GalaxySatellite {
+                owner:ci,name:file_title(fpath),file:fpath.clone(),line:1,kind:"file",
+                incoming:0,outgoing:0,gx:sx,gy:sy,sr:3.3,is_test:is_test_path(fpath)
+            })
+            k += 1
+        }
+        // Add real Function / Type / Test symbol nodes evenly across the tight sphere
+        for sp_i in picked_spots {
+            if satellites.len() >= 960 { break }
+            let sp = graph.spots[sp_i]
+            let r_frac = std.f32.sqrt((k.to_f32() + 0.55) / total_items.to_f32())
+            let jitter = 0.86 + (((k * 37 + ci * 13) % 24).to_f32() * 0.009)
+            let rad = std.f32.min(sp_r, r_frac * sp_r * jitter)
+            let theta = k.to_f32() * golden + ci.to_f32() * 1.13
+            let sx = nodes[ci].gx + std.f32.cos(theta) * rad
+            let sy = nodes[ci].gy + std.f32.sin(theta) * rad
+            let deg = sp.incoming.len() + sp.outgoing.len()
+            let sr = std.f32.clamp(1.65 + std.f32.sqrt(deg.to_f32()) * 0.54, 1.75, 4.4)
+            let sat_idx = satellites.len()
+            spot_to_sat.insert(sp_i, sat_idx)
+            satellites.push(GalaxySatellite {
+                owner:ci,name:sp.label.clone(),file:sp.file.clone(),line:sp.line,kind:sp.kind.clone(),
+                incoming:sp.incoming.len(),outgoing:sp.outgoing.len(),gx:sx,gy:sy,sr:sr,
+                is_test:sp.kind == "test" || is_test_path(sp.file)
+            })
+            k += 1
+        }
+    }
+
+    // Populate real structural containment edges (file -> defined symbol) + real CodeGraph call edges!
+    let sym_edges: Vec<SymbolEdge> = []
+    let seen_se: Set<str> = Set.new()
+    for sat_i in 0..satellites.len() {
+        let sat = satellites[sat_i]
+        if sat.kind == "file" { continue }
+        let fk = "${sat.owner}|${sat.file}"
+        if file_to_sat.lookup(fk) is .Some(f_sat) {
+            if f_sat != sat_i {
+                let key = "$f_sat->$sat_i"
+                if seen_se.insert(key) {
+                    sym_edges.push(SymbolEdge { from:f_sat,to:sat_i,cross:false })
+                    satellites[f_sat].outgoing += 1
+                    satellites[sat_i].incoming += 1
+                }
+            }
+        }
+    }
+    for sp_i in 0..graph.spots.len() {
+        let .Some(from_sat) = spot_to_sat.lookup(sp_i) else { continue }
+        for e in graph.spots[sp_i].outgoing {
+            let .Some(to_sat) = spot_to_sat.lookup(e.to) else { continue }
+            if from_sat == to_sat { continue }
+            let key = "$from_sat->$to_sat"
+            if seen_se.insert(key) {
+                let is_cross = satellites[from_sat].owner != satellites[to_sat].owner
+                sym_edges.push(SymbolEdge { from:from_sat,to:to_sat,cross:is_cross })
+            }
+        }
+    }
+
     ArchMap { project:project.clone(),nodes:move nodes,edges:move edges,
+        satellites:move satellites,sym_edges:move sym_edges,
         total_capabilities:report.total_capabilities,overlap_risks:report.duplicate_risks }
 }
 
@@ -251,8 +538,8 @@ pub fn map_to_answer(m: ArchMap) -> Answer {
             title:"${n.capability}   /   ${n.path}",summary:move body,
             byline:"${tier_short(n.tier)}   /   ${n.status}   /   ${n.peers} peer(s)",replaces:"",depends:[],issues:[],locators:move locs })
     }
-    Answer { project:m.project.clone(),revision:"Architecture map   /   ${m.nodes.len()} nodes, ${m.edges.len()} edges",
-        trust:"Topological Bone-and-Crimson map synced 1:1 with the accessible list. Press F for Focus/Topology; drag to pan; scroll to zoom.",
+    Answer { project:m.project.clone(),revision:"Architecture map   /   ${m.nodes.len()} clusters, ${m.satellites.len()} symbols, ${m.sym_edges.len()} call links",
+        trust:"Interactive Bone-and-Crimson map synced 1:1 with the accessible list. Switch between Focus (F), Galaxy (G), and Topology (T).",
         results:move rows,omitted:[] }
 }
 

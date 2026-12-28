@@ -276,7 +276,7 @@ priv fn help_text() -> str {
 Quickstart:
   marrow init [path] [--name <id>]    Initialize & index a repository in place
   marrow brief                        Where we left off, live Git, sessions & reviews
-  marrow view [map|topology|notes|inbox|dashboard|timeline|code|files]
+  marrow view [map|galaxy|topology|notes|inbox|dashboard|timeline|code|files]
                                       Open the native BLOOD GPU desktop UI
   marrow list                         List initialized repositories
 

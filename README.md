@@ -23,13 +23,24 @@ Marrow installs a single native binary, runs `marrow init` in place (read-only o
 ### Focus Graph — Live Dependency Traversal (`marrow view map`)
 ![Marrow Focus Graph](docs/screenshots/focus-map.png)
 
-| 4-Tier Architectural Topology (`marrow view topology`) | Workspace Telemetry & Hatched Benchmarks (`marrow view dashboard`) |
-|---|---|
-| ![Marrow 4-Tier Topology](docs/screenshots/architecture-map.png) | ![Marrow Workspace Telemetry](docs/screenshots/dashboard.png) |
+### Hierarchical LOD Galaxy Constellation (`marrow view galaxy`)
+*1-click toggle between `FOCUS [F]`, `GALAXY [G]`, and `TOPOLOGY [T]`: macro single-dot clusters (`< 145%`) shatter into tight, self-contained Bone & Crimson crystalline symbol spheres (`>= 145%`), and clicking any symbol fires GPU-pulsing Arterial Crimson incoming caller rays and Marrow Gold outgoing callee rays:*
 
-| 1-Click Proposal Review Inbox (`marrow view inbox`) | Where We Left Off & Citation Recall (`marrow view notes`) |
+| LOD 0 — Macro Constellation (`100%`) | LOD 1 — Shattered Spheres (`260%`) |
 |---|---|
-| ![Marrow Review Inbox](docs/screenshots/review-inbox.png) | ![Marrow Where We Left Off](docs/screenshots/where-we-left-off.png) |
+| ![Marrow Galaxy Macro Constellation](docs/screenshots/galaxy-map.png) | ![Marrow Galaxy Shattered Spheres](docs/screenshots/galaxy-shatter.png) |
+
+| LOD 2 — Symbol Call-Ray Spotlight (`290%`) | 4-Tier Architectural Topology (`marrow view topology`) |
+|---|---|
+| ![Marrow Galaxy Symbol Spotlight](docs/screenshots/galaxy-symbol.png) | ![Marrow 4-Tier Topology](docs/screenshots/architecture-map.png) |
+
+| Workspace Telemetry & Hatched Benchmarks (`marrow view dashboard`) | 1-Click Proposal Review Inbox (`marrow view inbox`) |
+|---|---|
+| ![Marrow Workspace Telemetry](docs/screenshots/dashboard.png) | ![Marrow Review Inbox](docs/screenshots/review-inbox.png) |
+
+| Where We Left Off & Citation Recall (`marrow view notes`) | |
+|---|---|
+| ![Marrow Where We Left Off](docs/screenshots/where-we-left-off.png) | |
 
 ---
 
@@ -43,7 +54,7 @@ Marrow solves all five deterministically on your machine:
 2. **Canonical Ownership Guard** — Automatically maps canonical owners per capability across your repo. Before creating any new module, agents run `marrow owner-check <path>` and receive an immediate `duplicate-warning` pointing to the existing canonical owner instead of bolting on a duplicate.
 3. **Context-Diet Task Brief Packs** — Compiles minimal whole-file task packs (`marrow pack "<task>"`) using graph neighbors, linked tests, active decisions, and historical precision — paired with an explicit **Named Omission Manifest** and measured token-savings receipt (typically saving 75–97% of workspace bytes without mid-file truncation).
 4. **Lean Memory Split & Multi-Harness Coordination** — Separates **auto-captured mechanical facts** (Git branch/commit/worktree, file deltas, test runs, reopened stale citations — zero approval friction) from **human-reviewed decisions** (propose-only from agents, distinct-reviewer `accept` / `reject` / `reverse`, crash-safe metadata-only `receipt` lookups). Adds live **multi-harness check-in, advisory soft file leases (with automatic TTL expiry), overlap detection, and zero-copy-paste handoffs**.
-5. **Native BLOOD GPU Desktop UI + Portable Transfer** — Built directly on BLOOD's official `pkg/ui` + `ui.app`: interactive **Focus Graph** (click any caller or dependency to fly through your architecture with animated GPU pulses), **4-Tier Topology Map** (Foundation -> Storage -> Intelligence -> Surfaces, with drag-pan and wheel-zoom), **Workspace Telemetry** with diagonal hatched metric bars, 1-click **Review Inbox**, keyboard-only navigation, accessible list parity, and SHA-256 verified selective `export` / `import`.
+5. **Native BLOOD GPU Desktop UI + Portable Transfer** — Built directly on BLOOD's official `pkg/ui` + `ui.app`: 1-click toggleable **Focus Graph** (click any caller or dependency to fly through your architecture with animated GPU pulses), **Hierarchical LOD Galaxy Constellation** (macro Bone & Crimson cluster dots shatter on zoom into tight crystalline file/symbol spheres with GPU-pulsing incoming Crimson & outgoing Gold call rays), **4-Tier Topology Map** (Foundation -> Storage -> Intelligence -> Surfaces, with drag-pan and wheel-zoom), **Workspace Telemetry** with diagonal hatched metric bars, 1-click **Review Inbox**, keyboard-only navigation, accessible list parity, and SHA-256 verified selective `export` / `import`.
 
 ---
 
@@ -116,6 +127,7 @@ marrow checkout codex-1 codex "Router refactor done; all tests green."
 
 # Open the native BLOOD GPU desktop UI
 marrow view map         # Interactive Focus Graph (animated GPU dependency pulses)
+marrow view galaxy      # Hierarchical LOD Galaxy Constellation (Macro -> Shattered Spheres -> Call-Ray Spotlight)
 marrow view topology    # 4-Tier Whole-System Architectural Topology
 marrow view dashboard   # Workspace Telemetry & Diagonal Hatched Benchmarks
 marrow view inbox       # 1-Click Proposal Review Inbox

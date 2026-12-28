@@ -23,7 +23,8 @@ priv struct Notebook {
     can_review: bool = false
     inbox_view: bool = false
     map_view: bool = false
-    focus_mode: bool = true
+    map_mode: u64 = 0     // 0=Focus, 1=Galaxy, 2=Topology
+    selected_sym: Option<u64> = .None
     pan_x: i64 = 0
     pan_y: i64 = 0
     zoom: i64 = 100
@@ -139,11 +140,14 @@ priv enum UiMsg {
     SubTab(u64)          // 0..3
     SelectRow(u64)       // index in v.rows
     SelectCapNode(u64)   // index in arch_map.nodes
+    ShatterCluster(u64)  // zoom straight into a macro cluster dot and shatter it into symbols
+    SelectGalaxySym(u64) // spotlight one individual symbol inside a shattered cluster
+    ClearGalaxySym
     MoveDelta(i64)       // -1 / +1
     Search(str)
     ClearSearch
-    ToggleFocusMode
-    SetFocusMode(bool)
+    CycleMapMode
+    SetMapMode(u64)
     ZoomDelta(i64)
     ResetView
     Pan(i64, i64)
@@ -268,10 +272,8 @@ priv fn apply_msg(mut s: AppState, move msg: UiMsg)
         .SubTab(tab) => {
             s.v.focus_file = ""
             if s.v.map_view {
-                if tab == 0 { s.v.mode = 0; s.v.focus_mode = true }
-                else if tab == 1 { s.v.mode = 0; s.v.focus_mode = false }
-                else if tab == 2 { s.v.mode = 1 }
-                else { s.v.mode = 2 }
+                if tab <= 2 { s.v.mode = 0; s.v.map_mode = tab; s.v.zoom = 100; s.v.pan_x = 0; s.v.pan_y = 0 }
+                else { s.v.mode = 1 }
                 reload_state(mut s,true)
                 return
             }
@@ -286,6 +288,7 @@ priv fn apply_msg(mut s: AppState, move msg: UiMsg)
             if idx < s.v.rows.len() { s.v.selected = idx }
         }
         .SelectCapNode(node_idx) => {
+            s.v.selected_sym = .None
             if node_idx < s.workspace.arch_map.nodes.len() {
                 let target_id = s.workspace.arch_map.nodes[node_idx].id
                 for ri in 0..s.v.rows.len() {
@@ -295,6 +298,31 @@ priv fn apply_msg(mut s: AppState, move msg: UiMsg)
                     }
                 }
             }
+        }
+        .ShatterCluster(node_idx) => {
+            s.v.selected_sym = .None
+            if node_idx < s.workspace.arch_map.nodes.len() {
+                let n = s.workspace.arch_map.nodes[node_idx]
+                for ri in 0..s.v.rows.len() {
+                    if s.book.results[s.v.rows[ri]].id == n.id {
+                        s.v.selected = ri
+                        break
+                    }
+                }
+                s.v.zoom = 270
+                s.v.pan_x = -n.gx.to_i64()
+                s.v.pan_y = -n.gy.to_i64()
+            }
+        }
+        .SelectGalaxySym(sat_idx) => {
+            if s.v.selected_sym == .Some(sat_idx) {
+                s.v.selected_sym = .None
+            } else if sat_idx < s.workspace.arch_map.satellites.len() {
+                s.v.selected_sym = .Some(sat_idx)
+            }
+        }
+        .ClearGalaxySym => {
+            s.v.selected_sym = .None
         }
         .MoveDelta(delta) => {
             if s.v.rows.is_empty() { return }
@@ -313,13 +341,18 @@ priv fn apply_msg(mut s: AppState, move msg: UiMsg)
         }
         .ClearSearch => {
             s.v.filter = ""
+            s.v.selected_sym = .None
             find_notes(mut s.v,s.book)
         }
-        .ToggleFocusMode => {
-            s.v.focus_mode = !s.v.focus_mode
+        .CycleMapMode => {
+            s.v.map_mode = (s.v.map_mode + 1) % 3
+            s.v.selected_sym = .None
+            s.v.zoom = 100; s.v.pan_x = 0; s.v.pan_y = 0
         }
-        .SetFocusMode(on) => {
-            s.v.focus_mode = on
+        .SetMapMode(mode_id) => {
+            s.v.map_mode = mode_id % 3
+            s.v.selected_sym = .None
+            s.v.zoom = 100; s.v.pan_x = 0; s.v.pan_y = 0
             if !s.v.map_view || s.v.mode != 0 {
                 s.v.map_view = true
                 s.workspace.map_view = true
@@ -332,9 +365,11 @@ priv fn apply_msg(mut s: AppState, move msg: UiMsg)
             }
         }
         .ZoomDelta(dz) => {
-            s.v.zoom = std.num.clamp(s.v.zoom + dz,55i64,190i64)
+            s.v.zoom = std.num.clamp(s.v.zoom + dz,45i64,520i64)
+            if s.v.zoom < 145 { s.v.selected_sym = .None }
         }
         .ResetView => {
+            s.v.selected_sym = .None
             s.v.zoom = 100
             s.v.pan_x = 0
             s.v.pan_y = 0
@@ -563,14 +598,13 @@ priv fn draw_rail(s: AppState, mut v: ui.View<UiMsg>) {
     let foot_st = v.style(ui.Style { color: .Some(c_stone()), font: tab_font(10.5) })
     let notice_st = v.style(ui.Style { color: .Some(c_crimson_hot()), font: mono_font(10.5, true) })
 
-    let sub_labels = if s.v.map_view { ["FOCUS", "TOPOLOGY", "DASH", "TIMELINE"] }
+    let sub_labels = if s.v.map_view { ["FOCUS", "GALAXY", "TOPOLOGY", "DASH"] }
         else if s.v.inbox_view { ["PENDING", "AUDIT", "FACTS", "SESSIONS"] }
         else if s.v.exploring { ["SYMBOLS", "CALLS", "CALLERS", "TESTS"] }
         else if s.v.inventory { ["OVERVIEW", "CHANGES", "FILES", "GAPS"] }
         else { ["CURRENT", "HISTORY", "REVIEW", "RULES"] }
     let active_sub = if s.v.map_view {
-        if s.v.mode == 0 { if s.v.focus_mode { 0u64 } else { 1u64 } }
-        else if s.v.mode == 1 { 2u64 } else { 3u64 }
+        if s.v.mode == 0 { s.v.map_mode } else { 3u64 }
     } else { s.v.mode }
 
     v.col("rail", ui.Box { w: .Fixed { pt: 304.0 }, h: .Fill, style: rail_st }) { mut v =>
@@ -715,8 +749,9 @@ priv fn draw_focus_map(s: AppState, mut v: ui.View<UiMsg>) {
                 v.text("tier", tier_label(center_node.tier), lbl_stone)
             }
             v.row("hright", ui.Box { w: .Hug, h: .Fill, gap: 6.0, align: .Center }) { mut v =>
-                v.button_styled("m-foc", "FOCUS [F]", mode_on, UiMsg.SetFocusMode(true))
-                v.button_styled("m-top", "TOPOLOGY", mode_off, UiMsg.SetFocusMode(false))
+                v.button_styled("m-foc", "FOCUS [F]", mode_on, UiMsg.SetMapMode(0))
+                v.button_styled("m-gal", "GALAXY [G]", mode_off, UiMsg.SetMapMode(1))
+                v.button_styled("m-top", "TOPOLOGY [T]", mode_off, UiMsg.SetMapMode(2))
             }
         }
         v.rect("hud-r", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
@@ -920,13 +955,571 @@ priv fn draw_focus_map(s: AppState, mut v: ui.View<UiMsg>) {
             pad: ui.Insets { left: 18.0, top: 0.0, right: 18.0, bottom: 0.0 },
             style: v.style(ui.Style { bg: .Some(c_panel()) }),
         }) { mut v =>
-            v.text("hint", "Click any caller or dependency node to traverse  ·  F toggles 4-tier Topology  ·  ${m.nodes.len()} capabilities, ${m.edges.len()} edges", lbl_stone)
+            v.text("hint", "Click any caller or dependency node to traverse  ·  G Galaxy  ·  T Topology  ·  ${m.nodes.len()} capabilities, ${m.edges.len()} edges", lbl_stone)
             let copy_st = v.style(ui.Style {
                 bg: .Some(c_bone()), hover_bg: .Some(c_amber()), color: .Some(c_void()),
                 corners: ui.CornerShape.Sharp, pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 6.0 },
                 font: mono_font(10.5, true),
             })
             v.button_styled("copy", "COPY EVIDENCE", copy_st, UiMsg.CopyEvidence)
+        }
+    }
+}
+
+// Bone & Crimson architectural cluster palette — 100% Marrow / blood-lang.org identity.
+// Hubs glow in Arterial Crimson (Foundation / Review), Marrow Amber (Storage), Bone Ivory (Engine),
+// or Venous Rose (Surfaces); peripheral clusters rest in refined Ashen Bone.
+priv fn is_marrow_hub(n: MapNode, idx: u64, sel_idx: u64) -> bool {
+    idx == sel_idx || n.status != "canonical" || (n.incoming + n.outgoing) >= 11
+}
+
+priv fn marrow_cluster_ink(n: MapNode, idx: u64, sel_idx: u64, alpha: f32) -> ui.Color {
+    if !is_marrow_hub(n, idx, sel_idx) {
+        return col_rgb(0x8D8982u32, alpha * 0.88)
+    }
+    if n.status != "canonical" || n.tier == 0 { return col_rgb(0xFF3B56u32, alpha) }
+    if n.tier == 1 { return col_rgb(0xE2B86Au32, alpha) }
+    if n.tier == 2 { return col_rgb(0xEFECE4u32, alpha) }
+    col_rgb(0xC94B63u32, alpha)
+}
+
+// --- HIERARCHICAL LOD GALAXY CONSTELLATION (Bone & Crimson + Graphify 3-Stage LOD) ---
+priv fn draw_galaxy_map(s: AppState, mut v: ui.View<UiMsg>) {
+    let m = s.workspace.arch_map
+    let sel_idx = 0u64
+    if !s.v.rows.is_empty() {
+        let want = s.book.results[s.v.rows[s.v.selected]].id
+        for i in 0..m.nodes.len() {
+            if m.nodes[i].id == want { sel_idx = i; break }
+        }
+    }
+
+    let zf = s.v.zoom.to_f32() / 100.0
+    let px_f = s.v.pan_x.to_f32()
+    let py_f = s.v.pan_y.to_f32()
+    let cw = 900.0f32
+    let ch = 540.0f32
+    let ox = cw * 0.5
+    let oy = ch * 0.5
+    let shattered = s.v.zoom >= 145
+    let active_sym: Option<u64> = if shattered { s.v.selected_sym } else { .None }
+
+    // Precompute incoming/outgoing symbol neighbors when a symbol is clicked (LOD 2 Spotlight)
+    let sym_in: Set<u64> = Set.new()
+    let sym_out: Set<u64> = Set.new()
+    if active_sym is .Some(tsi) {
+        for se in m.sym_edges {
+            if se.to == tsi { sym_in.insert(se.from) }
+            if se.from == tsi { sym_out.insert(se.to) }
+        }
+    }
+
+    let hud_st = v.style(ui.Style { bg: .Some(c_void()), pad: ui.Insets { left: 18.0, top: 0.0, right: 18.0, bottom: 0.0 } })
+    let rule_st = v.style(ui.Style { bg: .Some(c_rule()) })
+    let lbl_bone = v.style(ui.Style { color: .Some(c_bone()), font: mono_font(11.5, true) })
+    let lbl_stone = v.style(ui.Style { color: .Some(c_stone()), font: mono_font(10.5, false) })
+    let lbl_amber = v.style(ui.Style { color: .Some(c_amber()), font: mono_font(10.0, true) })
+    let mode_on = v.style(ui.Style {
+        bg: .Some(c_crimson()), color: .Some(c_void()), corners: ui.CornerShape.Rounded, radius: 2.0,
+        pad: ui.Insets { left: 10.0, top: 4.0, right: 10.0, bottom: 4.0 }, font: mono_font(10.5, true),
+    })
+    let mode_off = v.style(ui.Style {
+        bg: .Some(c_card()), hover_bg: .Some(c_hover()), border_w: 1.0, border: .Some(c_border()),
+        color: .Some(c_stone()), hover_color: .Some(c_bone()), corners: ui.CornerShape.Sharp,
+        pad: ui.Insets { left: 9.0, top: 4.0, right: 9.0, bottom: 4.0 }, font: mono_font(10.5, true),
+    })
+
+    let lod_tag = if active_sym.is_some() { "SYMBOL SPOTLIGHT" } else if shattered { "SHATTERED SPHERES" } else { "MACRO CONSTELLATION" }
+
+    v.col("gal-stage", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        // Top HUD: Bone & Crimson LOD stamp + Zoom + Fit + 1-click Focus / Galaxy / Topology switcher
+        v.row("hud", ui.Box { w: .Fill, h: .Fixed { pt: 42.0 }, align: .Center, justify: .SpaceBetween, style: hud_st }) { mut v =>
+            v.row("hl", ui.Box { w: .Hug, h: .Fill, gap: 10.0, align: .Center }) { mut v =>
+                v.text("h1", "GALAXY", lbl_bone)
+                draw_ink_stamp(mut v, "lod", lod_tag, if shattered { c_crimson() } else { c_bone() }, c_void())
+                v.text("cnt", "${m.nodes.len()} clusters · ${m.satellites.len()} nodes", lbl_stone)
+            }
+            v.row("hr", ui.Box { w: .Hug, h: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                v.button_styled("zm", "-", mode_off, UiMsg.ZoomDelta(-35))
+                v.text("zp", "${s.v.zoom}%", lbl_bone)
+                v.button_styled("zpl", "+", mode_off, UiMsg.ZoomDelta(35))
+                v.button_styled("zr", "FIT [0]", mode_off, UiMsg.ResetView)
+                v.button_styled("mf", "FOCUS [F]", mode_off, UiMsg.SetMapMode(0))
+                v.button_styled("mg", "GALAXY [G]", mode_on, UiMsg.SetMapMode(1))
+                v.button_styled("mt", "TOPOLOGY [T]", mode_off, UiMsg.SetMapMode(2))
+            }
+        }
+        v.rect("hud-r", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
+
+        let vp_st = v.style(ui.Style { bg: .Some(c_void()), clip_children: true })
+        v.stack("gal-vp", ui.Box { w: .Fill, h: .Fill, style: vp_st }) { mut v =>
+            v.on_drag(|ev| -> Option<UiMsg> {
+                if ev.kind is .Move { return .Some(UiMsg.Pan(ev.dx.to_i64(), ev.dy.to_i64())) }
+                .None
+            })
+
+            // Ambient BLOOD/MARROW obsidian atmosphere: subtle rotating orbital reticles,
+            // precision crosshair hairlines, and micro bone-dust starfield (straight from blood-lang.org)
+            v.canvas("gal-atmo", ui.Size { w: cw, h: ch }) { mut ctx, _t =>
+                let ctr = ui.canvas.Pt.new(ox, oy)
+                let ring_hair = ui.canvas.StrokeStyle { width: 0.9, ink: col_rgb(0xEFECE4u32, 0.045) }
+                let ring_spin = ui.canvas.StrokeStyle {
+                    width: 1.0, ink: col_rgb(0xDC1F3Au32, 0.10),
+                    drift: ui.canvas.Drift.Spin { rad_per_s: 0.04 },
+                }
+                let ring_rev = ui.canvas.StrokeStyle {
+                    width: 0.9, ink: col_rgb(0xEFECE4u32, 0.07),
+                    drift: ui.canvas.Drift.Spin { rad_per_s: -0.028 },
+                }
+                ctx.ring(ctr, 150.0, 0.0, 6.283185, 1.0, ring_hair)
+                ctx.ring(ctr, 245.0, 0.0, 6.283185, 1.0, ring_hair)
+                ctx.ring(ctr, 150.0, 0.4, 1.1, 1.0, ring_spin)
+                ctx.ring(ctr, 150.0, 3.55, 4.25, 1.0, ring_spin)
+                ctx.ring(ctr, 245.0, 1.9, 2.75, 1.0, ring_rev)
+                ctx.ring(ctr, 245.0, 5.1, 5.85, 1.0, ring_rev)
+                // Precision subtle axis ticks
+                let axis = ui.canvas.StrokeStyle { width: 0.8, ink: col_rgb(0xEFECE4u32, 0.035) }
+                ctx.line(ui.canvas.Pt.new(ox - 275.0, oy), ui.canvas.Pt.new(ox + 275.0, oy), axis)
+                ctx.line(ui.canvas.Pt.new(ox, oy - 265.0), ui.canvas.Pt.new(ox, oy + 265.0), axis)
+                // Micro bone & crimson star-dust specks
+                let dust_bone = ui.canvas.StrokeStyle { width: 1.2, ink: col_rgb(0xEFECE4u32, 0.15) }
+                let dust_crim = ui.canvas.StrokeStyle { width: 1.3, ink: col_rgb(0xDC1F3Au32, 0.24) }
+                for k in 0u64..34u64 {
+                    let sx = 28.0 + ((k * 173 + 41) % 844).to_f32()
+                    let sy = 22.0 + ((k * 107 + 29) % 496).to_f32()
+                    let st = if k % 7 == 0 { dust_crim } else { dust_bone }
+                    ctx.ring(ui.canvas.Pt.new(sx, sy), 0.6, 0.0, 6.283185, 1.0, st)
+                }
+            }
+
+            if !shattered {
+                // =========================================================================
+                // LOD 0 — MACRO CONSTELLATION (zoom < 145%):
+                // ONE single clean Bone & Crimson dot per cluster + gossamer web + live
+                // arterial pulse along the active cluster's strongest arteries!
+                // Click any dot (or zoom past 145%) to SHATTER into its spherical constellation.
+                // =========================================================================
+                v.canvas("gal-macro-edges", ui.Size { w: cw, h: ch }) { mut ctx, _t =>
+                    let web_st = ui.canvas.StrokeStyle { width: 0.85, ink: col_rgb(0x9E9A94u32, 0.19) }
+                    let hot_in = ui.canvas.StrokeStyle { width: 1.15, ink: col_rgb(0xFF3B56u32, 0.52) }
+                    let hot_out = ui.canvas.StrokeStyle { width: 1.15, ink: col_rgb(0xE2B86Au32, 0.50) }
+                    let pulse_st = ui.canvas.StrokeStyle {
+                        width: 2.2, ink: col_rgb(0xFF3B56u32, 0.94),
+                        drift: ui.canvas.Drift.Slide { period_ns: 2100000000u64 },
+                    }
+                    let drawn = 0u64
+                    for e in m.edges {
+                        if drawn >= 210 { break }
+                        let a = m.nodes[e.from]
+                        let b = m.nodes[e.to]
+                        let p0 = ui.canvas.Pt.new(ox + (a.gx + px_f) * zf, oy + (a.gy + py_f) * zf)
+                        let p1 = ui.canvas.Pt.new(ox + (b.gx + px_f) * zf, oy + (b.gy + py_f) * zf)
+                        if e.to == sel_idx {
+                            ctx.line(p0, p1, hot_in)
+                        } else if e.from == sel_idx {
+                            ctx.line(p0, p1, hot_out)
+                        } else {
+                            ctx.line(p0, p1, web_st)
+                        }
+                        drawn += 1
+                    }
+                    // GPU-animated arterial pulses on the active hub's top connections
+                    let pulsed = 0u64
+                    for e in m.edges {
+                        if pulsed >= 8 { break }
+                        if e.to != sel_idx && e.from != sel_idx { continue }
+                        let a = m.nodes[e.from]
+                        let b = m.nodes[e.to]
+                        let p0 = ui.canvas.Pt.new(ox + (a.gx + px_f) * zf, oy + (a.gy + py_f) * zf)
+                        let p1 = ui.canvas.Pt.new(ox + (b.gx + px_f) * zf, oy + (b.gy + py_f) * zf)
+                        let mid = ui.canvas.Pt.new((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5)
+                        ctx.pulse(p0, mid, p1, 0.0, 0.22, 16.0, pulse_st)
+                        pulsed += 1
+                    }
+                }
+                v.canvas("gal-macro-dots", ui.Size { w: cw, h: ch }) { mut ctx, _t =>
+                    for i in 0..m.nodes.len() {
+                        let n = m.nodes[i]
+                        let sx = ox + (n.gx + px_f) * zf
+                        let sy = oy + (n.gy + py_f) * zf
+                        if sx < -24.0 || sy < -24.0 || sx > cw + 24.0 || sy > ch + 24.0 { continue }
+                        let r = std.f32.clamp(n.gr * zf, 2.8, 10.5)
+                        let pt = ui.canvas.Pt.new(sx, sy)
+                        let hub = is_marrow_hub(n, i, sel_idx)
+                        let fill = marrow_cluster_ink(n, i, sel_idx, if hub { 0.96 } else { 0.78 })
+                        if hub {
+                            let aura = marrow_cluster_ink(n, i, sel_idx, 0.18)
+                            ctx.ring(pt, r + 2.8, 0.0, 6.283185, 1.0, ui.canvas.StrokeStyle { width: 2.0, ink: aura })
+                        }
+                        if i == sel_idx {
+                            // Precision rotating BLOOD targeting reticle
+                            let ret = ui.canvas.StrokeStyle {
+                                width: 1.5, ink: col_rgb(0xFF3B56u32, 0.92),
+                                drift: ui.canvas.Drift.Spin { rad_per_s: 0.45 },
+                            }
+                            ctx.ring(pt, r + 7.0, 0.0, 1.15, 1.0, ret)
+                            ctx.ring(pt, r + 7.0, 2.09, 3.24, 1.0, ret)
+                            ctx.ring(pt, r + 7.0, 4.18, 5.33, 1.0, ret)
+                        }
+                        ctx.ring(pt, r * 0.5, 0.0, 6.283185, 1.0, ui.canvas.StrokeStyle { width: r, ink: fill })
+                        if hub {
+                            ctx.ring(pt, 0.9, 0.0, 6.283185, 1.0, ui.canvas.StrokeStyle { width: 1.6, ink: col_rgb(0xEFECE4u32, 0.55) })
+                        }
+                    }
+                }
+                // Crisp minimal tag on the active target cluster only (keeps Macro clean & zero-clutter!)
+                if sel_idx < m.nodes.len() {
+                    let sn = m.nodes[sel_idx]
+                    let sx = ox + (sn.gx + px_f) * zf
+                    let sy = oy + (sn.gy + py_f) * zf
+                    if sx > 20.0 && sy > 20.0 && sx < cw - 120.0 && sy < ch - 30.0 {
+                        let tag_st = v.style(ui.Style {
+                            bg: .Some(col_rgb(0x11100Fu32, 0.92)), color: .Some(c_bone()),
+                            border_w: 1.0, border: .Some(c_crimson()), corners: ui.CornerShape.Sharp,
+                            pad: ui.Insets { left: 7.0, top: 2.0, right: 7.0, bottom: 2.0 }, font: mono_font(10.0, true),
+                        })
+                        v.col("sel-tag", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: sx + 14.0, top: sy - 11.0 } }) { mut v =>
+                            v.text("t", "${sn.capability} · ${sn.symbols} sym", tag_st)
+                            v.on_click(UiMsg.ShatterCluster(sel_idx))
+                        }
+                    }
+                }
+                // Clickable cluster orbs: click any big dot to SHATTER & zoom straight into its sphere!
+                let hit_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(col_rgb(0xFF3B56u32, 0.16)), corners: ui.CornerShape.Circle })
+                for i in 0..m.nodes.len() {
+                    let n = m.nodes[i]
+                    let sx = ox + (n.gx + px_f) * zf
+                    let sy = oy + (n.gy + py_f) * zf
+                    if sx < 4.0 || sy < 4.0 || sx > cw - 4.0 || sy > ch - 4.0 { continue }
+                    let r = std.f32.clamp(n.gr * zf, 3.0, 11.0)
+                    let h_sz = std.f32.max(18.0, r * 2.4)
+                    v.col_at("mhit", i, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: sx - h_sz * 0.5, top: sy - h_sz * 0.5 } }) { mut v =>
+                        v.rect("orb", ui.Box { w: .Fixed { pt: h_sz }, h: .Fixed { pt: h_sz }, style: hit_st })
+                        v.on_click(UiMsg.ShatterCluster(i))
+                    }
+                }
+            } else {
+                // =========================================================================
+                // LOD 1 & LOD 2 — SHATTERED SPHERICAL CONSTELLATIONS (zoom >= 145%):
+                // Each big cluster dot is GONE — broken apart into a TIGHT, SEPARATE
+                // Bone & Crimson spherical web of its real files, functions, and tests!
+                // Clicking any symbol dims unrelated nodes and fires GPU-pulsing Arterial
+                // Crimson (incoming) & Marrow Gold (outgoing) call rays!
+                // =========================================================================
+                let spotlight = active_sym.is_some()
+
+                // Layer 0a: Subtle sphere perimeter halos + delicate long inter-cluster bridges
+                v.canvas("gal-sym-cross", ui.Size { w: cw, h: ch }) { mut ctx, _t =>
+                    // Faint orbital perimeter hairlines framing each visible shattered sphere
+                    let halos = 0u64
+                    for ci in 0..m.nodes.len() {
+                        if halos >= 40 { break }
+                        let cn = m.nodes[ci]
+                        let cx = ox + (cn.gx + px_f) * zf
+                        let cy = oy + (cn.gy + py_f) * zf
+                        let sr = cn.sphere_r * zf + 6.0
+                        if cx + sr < -10.0 || cy + sr < -10.0 || cx - sr > cw + 10.0 || cy - sr > ch + 10.0 { continue }
+                        let rim_a = if spotlight { 0.05 } else if ci == sel_idx { 0.24 } else { 0.11 }
+                        let rim_col = marrow_cluster_ink(cn, ci, sel_idx, rim_a)
+                        ctx.ring(ui.canvas.Pt.new(cx, cy), sr, 0.0, 6.283185, 1.0, ui.canvas.StrokeStyle { width: 0.85, ink: rim_col })
+                        halos += 1
+                    }
+                    // Delicate cross-cluster call bridges visible in the viewport
+                    let cross_st = ui.canvas.StrokeStyle {
+                        width: 0.7,
+                        ink: col_rgb(0x8A8680u32, if spotlight { 0.04 } else { 0.15 }),
+                    }
+                    let drawn = 0u64
+                    for se in m.sym_edges {
+                        if !se.cross { continue }
+                        if drawn >= 195 { break }
+                        if active_sym is .Some(tsi) {
+                            if se.from == tsi || se.to == tsi { continue }
+                        }
+                        let a = m.satellites[se.from]
+                        let b = m.satellites[se.to]
+                        let x1 = ox + (a.gx + px_f) * zf
+                        let y1 = oy + (a.gy + py_f) * zf
+                        let x2 = ox + (b.gx + px_f) * zf
+                        let y2 = oy + (b.gy + py_f) * zf
+                        let a_in = x1 >= -24.0 && x1 <= cw + 24.0 && y1 >= -24.0 && y1 <= ch + 24.0
+                        let b_in = x2 >= -24.0 && x2 <= cw + 24.0 && y2 >= -24.0 && y2 <= ch + 24.0
+                        if !a_in && !b_in { continue }
+                        ctx.line(ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(x2, y2), cross_st)
+                        drawn += 1
+                    }
+                }
+
+                // Layer 0b: Crisp crystalline INTERNAL web inside visible shattered spheres + LOD 2 spotlight rays!
+                v.canvas("gal-sym-intra", ui.Size { w: cw, h: ch }) { mut ctx, _t =>
+                    let intra_st = ui.canvas.StrokeStyle {
+                        width: 0.78,
+                        ink: col_rgb(0xC9C3B8u32, if spotlight { 0.05 } else { 0.28 }),
+                    }
+                    let drawn = 0u64
+                    for se in m.sym_edges {
+                        if se.cross { continue }
+                        if drawn >= 200 { break }
+                        if active_sym is .Some(tsi) {
+                            if se.from == tsi || se.to == tsi { continue }
+                        }
+                        let a = m.satellites[se.from]
+                        let b = m.satellites[se.to]
+                        let x1 = ox + (a.gx + px_f) * zf
+                        let y1 = oy + (a.gy + py_f) * zf
+                        let x2 = ox + (b.gx + px_f) * zf
+                        let y2 = oy + (b.gy + py_f) * zf
+                        if (x1 < -20.0 && x2 < -20.0) || (x1 > cw + 20.0 && x2 > cw + 20.0) ||
+                           (y1 < -20.0 && y2 < -20.0) || (y1 > ch + 20.0 && y2 > ch + 20.0) { continue }
+                        ctx.line(ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(x2, y2), intra_st)
+                        drawn += 1
+                    }
+                    // LOD 2: Vivid Arterial Crimson incoming caller rays + Marrow Gold outgoing callee rays!
+                    if active_sym is .Some(tsi) {
+                        let in_ray = ui.canvas.StrokeStyle { width: 1.35, ink: col_rgb(0xFF3B56u32, 0.88) }
+                        let out_ray = ui.canvas.StrokeStyle { width: 1.35, ink: col_rgb(0xE8C170u32, 0.88) }
+                        let in_pulse = ui.canvas.StrokeStyle {
+                            width: 2.4, ink: col_rgb(0xFF6B81u32, 0.98),
+                            drift: ui.canvas.Drift.Slide { period_ns: 1500000000u64 },
+                        }
+                        let rays = 0u64
+                        for se in m.sym_edges {
+                            if se.from != tsi && se.to != tsi { continue }
+                            if rays >= 46 { break }
+                            let a = m.satellites[se.from]
+                            let b = m.satellites[se.to]
+                            let p0 = ui.canvas.Pt.new(ox + (a.gx + px_f) * zf, oy + (a.gy + py_f) * zf)
+                            let p1 = ui.canvas.Pt.new(ox + (b.gx + px_f) * zf, oy + (b.gy + py_f) * zf)
+                            if se.from == tsi {
+                                ctx.line(p0, p1, out_ray)
+                            } else {
+                                ctx.line(p0, p1, in_ray)
+                                if rays < 14 {
+                                    let mid = ui.canvas.Pt.new((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5)
+                                    ctx.pulse(p0, mid, p1, 0.0, 0.24, 14.0, in_pulse)
+                                }
+                            }
+                            rays += 1
+                        }
+                    }
+                }
+
+                // Layer 1 & 2: Visible shattered symbol spheres (viewport-culled first -> 0 drops!)
+                v.canvas("gal-sym-a", ui.Size { w: cw, h: ch }) { mut ctx, _t =>
+                    let drawn = 0u64
+                    for si in 0..m.satellites.len() {
+                        let sat = m.satellites[si]
+                        let sx = ox + (sat.gx + px_f) * zf
+                        let sy = oy + (sat.gy + py_f) * zf
+                        if sx < -18.0 || sy < -18.0 || sx > cw + 18.0 || sy > ch + 18.0 { continue }
+                        if drawn >= 210 { break }
+                        let r = std.f32.clamp(sat.sr * (0.62 + zf * 0.36), 2.1, 8.2)
+                        let is_target = active_sym == .Some(si)
+                        let is_rel = is_target || sym_in.contains(si) || sym_out.contains(si)
+                        let alpha = if !spotlight { 0.94 } else if is_rel { 0.98 } else { 0.14 }
+                        let owner_n = m.nodes[sat.owner]
+                        let col = if spotlight && is_rel && !is_target {
+                            if sym_in.contains(si) { col_rgb(0xFF3B56u32, 0.98) } else { col_rgb(0xE8C170u32, 0.98) }
+                        } else {
+                            marrow_cluster_ink(owner_n, sat.owner, sel_idx, alpha)
+                        }
+                        let pt = ui.canvas.Pt.new(sx, sy)
+                        ctx.ring(pt, r * 0.5, 0.0, 6.283185, 1.0, ui.canvas.StrokeStyle { width: r, ink: col })
+                        if sat.kind == "file" && (!spotlight || is_rel) {
+                            ctx.ring(pt, 0.9, 0.0, 6.283185, 1.0, ui.canvas.StrokeStyle { width: 1.5, ink: col_rgb(0x0A0A0Au32, 0.72) })
+                        }
+                        if is_target {
+                            // Rotating BLOOD crimson targeting reticle around the spotlighted symbol!
+                            let ret = ui.canvas.StrokeStyle {
+                                width: 1.6, ink: c_bone(),
+                                drift: ui.canvas.Drift.Spin { rad_per_s: 0.55 },
+                            }
+                            ctx.ring(pt, r + 4.5, 0.0, 1.25, 1.0, ret)
+                            ctx.ring(pt, r + 4.5, 2.09, 3.34, 1.0, ret)
+                            ctx.ring(pt, r + 4.5, 4.18, 5.43, 1.0, ret)
+                        }
+                        drawn += 1
+                    }
+                }
+
+                v.canvas("gal-sym-b", ui.Size { w: cw, h: ch }) { mut ctx, _t =>
+                    let seen = 0u64
+                    let drawn = 0u64
+                    for si in 0..m.satellites.len() {
+                        let sat = m.satellites[si]
+                        let sx = ox + (sat.gx + px_f) * zf
+                        let sy = oy + (sat.gy + py_f) * zf
+                        if sx < -18.0 || sy < -18.0 || sx > cw + 18.0 || sy > ch + 18.0 { continue }
+                        seen += 1
+                        if seen <= 210 { continue }
+                        if drawn >= 210 { break }
+                        let r = std.f32.clamp(sat.sr * (0.62 + zf * 0.36), 2.1, 8.2)
+                        let is_target = active_sym == .Some(si)
+                        let is_rel = is_target || sym_in.contains(si) || sym_out.contains(si)
+                        let alpha = if !spotlight { 0.94 } else if is_rel { 0.98 } else { 0.14 }
+                        let owner_n = m.nodes[sat.owner]
+                        let col = if spotlight && is_rel && !is_target {
+                            if sym_in.contains(si) { col_rgb(0xFF3B56u32, 0.98) } else { col_rgb(0xE8C170u32, 0.98) }
+                        } else {
+                            marrow_cluster_ink(owner_n, sat.owner, sel_idx, alpha)
+                        }
+                        let pt = ui.canvas.Pt.new(sx, sy)
+                        ctx.ring(pt, r * 0.5, 0.0, 6.283185, 1.0, ui.canvas.StrokeStyle { width: r, ink: col })
+                        if sat.kind == "file" && (!spotlight || is_rel) {
+                            ctx.ring(pt, 0.9, 0.0, 6.283185, 1.0, ui.canvas.StrokeStyle { width: 1.5, ink: col_rgb(0x0A0A0Au32, 0.72) })
+                        }
+                        if is_target {
+                            let ret = ui.canvas.StrokeStyle {
+                                width: 1.6, ink: c_bone(),
+                                drift: ui.canvas.Drift.Spin { rad_per_s: 0.55 },
+                            }
+                            ctx.ring(pt, r + 4.5, 0.0, 1.25, 1.0, ret)
+                            ctx.ring(pt, r + 4.5, 2.09, 3.34, 1.0, ret)
+                            ctx.ring(pt, r + 4.5, 4.18, 5.43, 1.0, ret)
+                        }
+                        drawn += 1
+                    }
+                }
+
+                // Layer 3: Cluster headers + clickable symbol hitboxes + crisp collision-free labels + BLOOD Spotlight card
+                let sym_hit = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(col_rgb(0xFF3B56u32, 0.18)), corners: ui.CornerShape.Circle })
+                let sym_lbl_hi = v.style(ui.Style { color: .Some(c_bone()), font: mono_font(10.5, true) })
+                let sym_lbl_md = v.style(ui.Style { color: .Some(c_bone_mid()), font: mono_font(10.0, false) })
+                let sym_lbl_lo = v.style(ui.Style { color: .Some(col_rgb(0x8A8680u32, 0.28)), font: mono_font(9.5, false) })
+                let cap_hdr_hi = v.style(ui.Style { color: .Some(c_crimson_hot()), font: mono_font(9.5, true) })
+                let cap_hdr_lo = v.style(ui.Style { color: .Some(col_rgb(0x8A8680u32, if spotlight { 0.25 } else { 0.72 })), font: mono_font(9.5, true) })
+
+                let placed_x: Vec<f32> = []
+                let placed_y: Vec<f32> = []
+
+                // Render BLOOD-styled sharp 0px spotlight telemetry readout first (zero occlusion!)
+                if active_sym is .Some(tsi) {
+                    let ts = m.satellites[tsi]
+                    let tsx = ox + (ts.gx + px_f) * zf
+                    let tsy = oy + (ts.gy + py_f) * zf
+                    let tr = std.f32.clamp(ts.sr * (0.62 + zf * 0.36), 3.0, 8.2)
+                    let px_pill = std.f32.clamp(tsx + tr + 14.0, 16.0, cw - 390.0)
+                    let py_pill = std.f32.clamp(tsy - 16.0, 14.0, ch - 44.0)
+                    placed_x.push(px_pill); placed_y.push(py_pill)
+                    placed_x.push(px_pill + 115.0); placed_y.push(py_pill)
+                    placed_x.push(px_pill + 230.0); placed_y.push(py_pill)
+                    placed_x.push(px_pill + 345.0); placed_y.push(py_pill)
+                    placed_x.push(px_pill); placed_y.push(py_pill + 16.0)
+                    placed_x.push(px_pill + 115.0); placed_y.push(py_pill + 16.0)
+                    placed_x.push(px_pill + 230.0); placed_y.push(py_pill + 16.0)
+                    placed_x.push(px_pill + 345.0); placed_y.push(py_pill + 16.0)
+                    let links = ts.incoming + ts.outgoing
+                    let card_st = v.style(ui.Style {
+                        bg: .Some(col_rgb(0x11100Fu32, 0.96)), border_w: 1.0, border: .Some(c_crimson()),
+                        corners: ui.CornerShape.Sharp, pad: ui.Insets { left: 8.0, top: 5.0, right: 10.0, bottom: 5.0 },
+                    })
+                    v.col("sym-pill", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: px_pill, top: py_pill } }) { mut v =>
+                        v.row("sp-in", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center, style: card_st }) { mut v =>
+                            draw_ink_stamp(mut v, "sp-k", std.text.upper(ts.kind), c_crimson(), c_void())
+                            v.text("sp-n", "${ts.name}  ·  $links links  ·  ${ts.outgoing} out  ·  ${ts.incoming} in  ·  ${file_title(ts.file)}#L${ts.line}", sym_lbl_hi)
+                        }
+                        v.on_click(UiMsg.ClearGalaxySym)
+                    }
+                }
+
+                // Crisp minimal uppercase BLOOD cluster tags anchored cleanly above each visible shattered sphere
+                for ci in 0..m.nodes.len() {
+                    let cn = m.nodes[ci]
+                    let cx = ox + (cn.gx + px_f) * zf
+                    let cy = oy + (cn.gy + py_f) * zf - (cn.sphere_r * zf) - 18.0
+                    if cx < 24.0 || cy < 10.0 || cx > cw - 68.0 || cy > ch - 22.0 { continue }
+                    let hx = cx - 28.0
+                    let collides = for pi in 0..placed_x.len() {
+                        let dx = if hx > placed_x[pi] { hx - placed_x[pi] } else { placed_x[pi] - hx }
+                        let dy = if cy > placed_y[pi] { cy - placed_y[pi] } else { placed_y[pi] - cy }
+                        if dx < 92.0 && dy < 18.0 { break true }
+                    } else { false }
+                    if collides { continue }
+                    placed_x.push(hx); placed_y.push(cy)
+                    let hst = if ci == sel_idx && !spotlight { cap_hdr_hi } else { cap_hdr_lo }
+                    v.col_at("chdr", ci, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: hx, top: cy } }) { mut v =>
+                        v.text("ct", "[ ${std.text.upper(cn.capability)} ]", hst)
+                    }
+                }
+
+                // Visible clickable symbols + collision-guarded labels
+                let hit_count = 0u64
+                let lbl_count = 0u64
+                for si in 0..m.satellites.len() {
+                    let sat = m.satellites[si]
+                    let sx = ox + (sat.gx + px_f) * zf
+                    let sy = oy + (sat.gy + py_f) * zf
+                    if sx < 10.0 || sy < 10.0 || sx > cw - 10.0 || sy > ch - 10.0 { continue }
+                    let r = std.f32.clamp(sat.sr * (0.62 + zf * 0.36), 2.2, 8.2)
+                    let is_target = active_sym == .Some(si)
+                    let is_rel = is_target || sym_in.contains(si) || sym_out.contains(si)
+                    if hit_count < 140 {
+                        let hs = std.f32.max(15.0, r * 2.2)
+                        v.col_at("shit", si, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: sx - hs * 0.5, top: sy - hs * 0.5 } }) { mut v =>
+                            v.rect("o", ui.Box { w: .Fixed { pt: hs }, h: .Fixed { pt: hs }, style: sym_hit })
+                            v.on_click(UiMsg.SelectGalaxySym(si))
+                        }
+                        hit_count += 1
+                    }
+                    if is_target || lbl_count >= 28 { continue }
+                    let deg = sat.incoming + sat.outgoing
+                    let want = if spotlight { is_rel || (sat.owner == sel_idx && deg >= 3) } else { sat.kind == "file" || deg >= 3 || (sat.owner == sel_idx && deg >= 1) }
+                    if !want { continue }
+                    let lx = sx + r + 5.0
+                    let ly = sy - 7.0
+                    if lx > cw - 110.0 { continue }
+                    let collides = for pi in 0..placed_x.len() {
+                        let dx = if lx > placed_x[pi] { lx - placed_x[pi] } else { placed_x[pi] - lx }
+                        let dy = if ly > placed_y[pi] { ly - placed_y[pi] } else { placed_y[pi] - ly }
+                        if dx < 104.0 && dy < 17.0 { break true }
+                    } else { false }
+                    if collides { continue }
+                    placed_x.push(lx); placed_y.push(ly)
+                    let lst = if !spotlight { if sat.kind == "file" || deg >= 6 { sym_lbl_hi } else { sym_lbl_md } }
+                        else if is_rel { sym_lbl_hi } else { sym_lbl_lo }
+                    v.col_at("slbl", si, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: lx, top: ly } }) { mut v =>
+                        v.text("n", sat.name, lst)
+                        v.on_click(UiMsg.SelectGalaxySym(si))
+                    }
+                    lbl_count += 1
+                }
+            }
+        }
+        v.on_input(|move ev| -> ui.Reply<UiMsg> {
+            match move ev.kind {
+                .Wheel { dy, .. } => {
+                    if dy < 0.0 { return .Send(UiMsg.ZoomDelta(28)) }
+                    if dy > 0.0 { return .Send(UiMsg.ZoomDelta(-28)) }
+                    .Take
+                }
+                _ => .Pass,
+            }
+        })
+
+        // Bottom live LOD inspector bar
+        v.rect("gb-r", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
+        v.row("gb-foot", ui.Box {
+            w: .Fill, h: .Fixed { pt: 46.0 }, align: .Center, justify: .SpaceBetween,
+            pad: ui.Insets { left: 18.0, top: 0.0, right: 18.0, bottom: 0.0 },
+            style: v.style(ui.Style { bg: .Some(c_panel()) }),
+        }) { mut v =>
+            if active_sym is .Some(tsi) {
+                let ts = m.satellites[tsi]
+                v.row("fl", ui.Box { w: .Hug, h: .Fill, gap: 10.0, align: .Center }) { mut v =>
+                    draw_ink_stamp(mut v, "s-st", std.text.upper(ts.kind), c_crimson(), c_void())
+                    v.text("p", "${ts.name}   ·   ${ts.file}#L${ts.line}", lbl_bone)
+                    v.text("m", "${ts.incoming} in (crimson)  ·  ${ts.outgoing} out (gold)", lbl_amber)
+                }
+                v.text("dr", "Esc or click again to clear spotlight", lbl_stone)
+            } else if sel_idx < m.nodes.len() {
+                let sel = m.nodes[sel_idx]
+                v.row("fl", ui.Box { w: .Hug, h: .Fill, gap: 10.0, align: .Center }) { mut v =>
+                    draw_ink_stamp(mut v, "s-st", std.text.upper(sel.status), if sel.status == "canonical" { c_bone() } else { c_crimson() }, c_void())
+                    v.text("p", "${sel.capability}  ->  ${sel.path}", lbl_bone)
+                    v.text("m", "${sel.symbols} sym · ${sel.incoming} in · ${sel.outgoing} out", lbl_amber)
+                }
+                v.text("dr", if shattered { "Click any symbol for call rays · Wheel out for Macro" } else { "Click any dot or scroll past 145% to shatter sphere" }, lbl_stone)
+            }
         }
     }
 }
@@ -983,8 +1576,9 @@ priv fn draw_topology_map(s: AppState, mut v: ui.View<UiMsg>) {
                 v.text("zp", "${s.v.zoom}%", lbl_bone)
                 v.button_styled("zpl", "+", mode_off, UiMsg.ZoomDelta(15))
                 v.button_styled("zr", "FIT [0]", mode_off, UiMsg.ResetView)
-                v.button_styled("mf", "FOCUS", mode_off, UiMsg.SetFocusMode(true))
-                v.button_styled("mt", "TOPOLOGY [F]", mode_on, UiMsg.SetFocusMode(false))
+                v.button_styled("mf", "FOCUS [F]", mode_off, UiMsg.SetMapMode(0))
+                v.button_styled("mg", "GALAXY [G]", mode_off, UiMsg.SetMapMode(1))
+                v.button_styled("mt", "TOPOLOGY [T]", mode_on, UiMsg.SetMapMode(2))
             }
         }
         v.rect("hud-r", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
@@ -1366,10 +1960,12 @@ priv fn draw_app(s: AppState, mut v: ui.View<UiMsg>) {
     v.key(ui.KeyIn.Down, no_mod, UiMsg.MoveDelta(1))
     v.key(ui.KeyIn.Escape, no_mod, UiMsg.ClearSearch)
     v.key(ui.KeyIn.Enter, no_mod, UiMsg.CopyEvidence)
-    v.key(ui.KeyIn.Char { ch: 102u32 }, no_mod, UiMsg.ToggleFocusMode) // 'f'
-    v.key(ui.KeyIn.Char { ch: 43u32 }, no_mod, UiMsg.ZoomDelta(15))    // '+'
-    v.key(ui.KeyIn.Char { ch: 61u32 }, no_mod, UiMsg.ZoomDelta(15))    // '='
-    v.key(ui.KeyIn.Char { ch: 45u32 }, no_mod, UiMsg.ZoomDelta(-15))   // '-'
+    v.key(ui.KeyIn.Char { ch: 102u32 }, no_mod, UiMsg.SetMapMode(0))   // 'f' Focus
+    v.key(ui.KeyIn.Char { ch: 103u32 }, no_mod, UiMsg.SetMapMode(1))   // 'g' Galaxy
+    v.key(ui.KeyIn.Char { ch: 116u32 }, no_mod, UiMsg.SetMapMode(2))   // 't' Topology
+    v.key(ui.KeyIn.Char { ch: 43u32 }, no_mod, UiMsg.ZoomDelta(20))    // '+'
+    v.key(ui.KeyIn.Char { ch: 61u32 }, no_mod, UiMsg.ZoomDelta(20))    // '='
+    v.key(ui.KeyIn.Char { ch: 45u32 }, no_mod, UiMsg.ZoomDelta(-20))   // '-'
     v.key(ui.KeyIn.Char { ch: 48u32 }, no_mod, UiMsg.ResetView)        // '0'
     v.key(ui.KeyIn.Left, no_mod, UiMsg.Pan(60, 0))
     v.key(ui.KeyIn.Right, no_mod, UiMsg.Pan(-60, 0))
@@ -1394,7 +1990,8 @@ priv fn draw_app(s: AppState, mut v: ui.View<UiMsg>) {
             v.rect("rail-rule", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: rule_st })
             v.col("main-stage", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                 if s.v.map_view && s.v.mode == 0 {
-                    if s.v.focus_mode { draw_focus_map(s, mut v) }
+                    if s.v.map_mode == 0 { draw_focus_map(s, mut v) }
+                    else if s.v.map_mode == 1 { draw_galaxy_map(s, mut v) }
                     else { draw_topology_map(s, mut v) }
                 } else if s.v.map_view && s.v.mode == 1 {
                     draw_dashboard_view(s, mut v)
@@ -1420,9 +2017,15 @@ pub fn notebook(project: LocalProject) -> bool
     } else if project.start_view == "inbox" && !project.workspace.is_none() {
         workspace.inbox_view = true; v.inbox_view = true
     } else if project.start_view == "map" && !project.workspace.is_none() {
-        workspace.map_view = true; v.map_view = true; v.mode = 0; v.focus_mode = true
+        workspace.map_view = true; v.map_view = true; v.mode = 0; v.map_mode = 0
+    } else if project.start_view == "galaxy" && !project.workspace.is_none() {
+        workspace.map_view = true; v.map_view = true; v.mode = 0; v.map_mode = 1
+    } else if project.start_view == "galaxy-shatter" && !project.workspace.is_none() {
+        workspace.map_view = true; v.map_view = true; v.mode = 0; v.map_mode = 1; v.zoom = 260
+    } else if project.start_view == "galaxy-symbol" && !project.workspace.is_none() {
+        workspace.map_view = true; v.map_view = true; v.mode = 0; v.map_mode = 1; v.zoom = 290
     } else if project.start_view == "topology" && !project.workspace.is_none() {
-        workspace.map_view = true; v.map_view = true; v.mode = 0; v.focus_mode = false
+        workspace.map_view = true; v.map_view = true; v.mode = 0; v.map_mode = 2
     } else if project.start_view == "dashboard" && !project.workspace.is_none() {
         workspace.map_view = true; v.map_view = true; v.mode = 1
     } else if project.start_view == "timeline" && !project.workspace.is_none() {
@@ -1432,6 +2035,30 @@ pub fn notebook(project: LocalProject) -> bool
     let state = AppState { project:project.clone(),workspace:move workspace,monitor:move monitor,v:move v,book:move book }
     reload_state(mut state,false)
     select_best_hub(mut state)
+    if (project.start_view == "galaxy-shatter" || project.start_view == "galaxy-symbol") && !state.workspace.arch_map.nodes.is_empty() && !state.v.rows.is_empty() {
+        let want = state.book.results[state.v.rows[state.v.selected]].id
+        let owner_idx = 0u64
+        for ni in 0..state.workspace.arch_map.nodes.len() {
+            if state.workspace.arch_map.nodes[ni].id == want {
+                owner_idx = ni
+                state.v.pan_x = -state.workspace.arch_map.nodes[ni].gx.to_i64()
+                state.v.pan_y = -state.workspace.arch_map.nodes[ni].gy.to_i64()
+                break
+            }
+        }
+        if project.start_view == "galaxy-symbol" {
+            let best_sat: Option<u64> = .None
+            let best_deg = 0u64
+            for si in 0..state.workspace.arch_map.satellites.len() {
+                let sat = state.workspace.arch_map.satellites[si]
+                if sat.owner == owner_idx && sat.kind != "file" {
+                    let d = sat.incoming + sat.outgoing
+                    if best_sat.is_none() || d > best_deg { best_deg = d; best_sat = .Some(si) }
+                }
+            }
+            state.v.selected_sym = best_sat
+        }
+    }
 
     let r = ui.app.Runner.open<ui.app.Main, UiMsg>()
     defer r.close()
