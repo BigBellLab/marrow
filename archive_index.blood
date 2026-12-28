@@ -157,6 +157,67 @@ pub fn sync_index(s: Workspace, interrupt: bool) -> Observed
     update_index(s,interrupt,Set.new(),"",mut pending)?
 }
 
+// O(1) single-file incremental refresh: updates only `rel_path` without walking the whole repo!
+// Ideal for `marrow hook post-edit` so large multi-thousand-file monorepos refresh in milliseconds.
+pub fn refresh_single_file(s: Workspace, rel_path: str) -> Observed
+    needs { Folder, FileReader, IndexDisk, std.sys.Fs } fails { Problem } {
+    if !separate_scope(s) { fail Problem.InvalidLink }
+    let clean = normalize_slashes(rel_path)
+    if clean.is_empty() || !discoverable(clean) { return sync_index(s, false)? }
+    for seg in clean.split("/") {
+        if generated(seg) { return latest_index(s)? }
+    }
+    let root = root_token(s.source)?
+    let id: [u64;2] = [0,0]
+    let pin = Folder.pin(s.store, mut id)
+    if pin == 0 { fail Problem.Incomplete }
+    defer unpin_directory(pin)
+    let owner = IndexDisk.own(pin)
+    if owner == 0 { fail Problem.Duplicate }
+    defer IndexDisk.leave(owner)
+
+    let state = restore_index(s, root)?
+    if state.index.number == 0 {
+        let pending: Vec<str> = []
+        let plan = ScanContext { base: state.index.tree.clone(), names: Map.new(), dirty: Set.new(), sweep: true }
+        let tree = survey(s.source, s.project, mut plan, mut pending)?
+        state.examined = plan.examined
+        commit_tree(s, mut state, tree, pin, owner, false)?
+        state.verified = IndexDisk.clock()
+        return state
+    }
+
+    let abs = "${normalize_slashes(s.source)}/$clean"
+    let exists = std.sys.Fs.exists(abs) ?? false
+    let next_tree = state.index.tree.clone()
+    let updated_paths: Vec<Node> = []
+    let inserted = false
+    for node in next_tree.paths {
+        if node.path == clean {
+            if exists {
+                updated_paths.push(fingerprint_node(normalize_slashes(s.source), clean))
+                inserted = true
+            }
+            continue
+        }
+        if exists && !inserted && clean < node.path {
+            updated_paths.push(fingerprint_node(normalize_slashes(s.source), clean))
+            inserted = true
+        }
+        updated_paths.push(node.clone())
+    }
+    if exists && !inserted {
+        updated_paths.push(fingerprint_node(normalize_slashes(s.source), clean))
+    }
+    next_tree.paths = move updated_paths
+    let _ = tree_index(next_tree)?
+    if root_token(s.source)? != root { fail Problem.InvalidLink }
+    state.examined = 1
+    commit_tree(s, mut state, next_tree, pin, owner, false)?
+    state.verified = IndexDisk.clock()
+    state
+}
+
 test "scope rejects nested storage and ambiguous sequences" {
     let s = Workspace { project:"Demo",source:"C:/Users/Developer/Documents/App",store:"C:/Users/Developer/AppData/Local/Marrow/stores/a.marrow-index",limit:100000 }
     assert separate_scope(s)

@@ -335,13 +335,53 @@ priv fn compute_galaxy_layout(mut nodes: Vec<MapNode>, edges: Vec<MapEdge>) {
 
 pub fn build_arch_map(project: str, tree: Tree, graph: CodeGraph) -> ArchMap {
     let report = build_owner_report(project,tree,graph,"")
+    // When a large monorepo has >48 capabilities, select the top 48 by structural importance
+    // (cross-file call connectivity + symbol weight + peer count) rather than alphabetical prefix!
+    let picked_owners: Vec<u64> = []
+    if report.owners.len() <= 48 {
+        for i in 0..report.owners.len() { picked_owners.push(i) }
+    } else {
+        let all_file_to_owner: Map<str,u64> = Map.new()
+        for i in 0..report.owners.len() {
+            all_file_to_owner.insert(report.owners[i].canonical_path.clone(), i)
+            for p in report.owners[i].peers { all_file_to_owner.insert(p.clone(), i) }
+        }
+        let weights = Vec.filled<u64>(report.owners.len(), 0u64)
+        for i in 0..report.owners.len() {
+            let o = report.owners[i]
+            let risk_bonus = if o.status != "canonical" { 8u64 } else { 0u64 }
+            weights[i] = o.symbol_count + o.peers.len() * 3 + risk_bonus
+        }
+        for sp in graph.spots {
+            let from_opt = all_file_to_owner.lookup(sp.file)
+            for e in sp.outgoing {
+                let to_opt = all_file_to_owner.lookup(graph.spots[e.to].file)
+                if from_opt is .Some(fi) {
+                    if to_opt is .Some(ti) {
+                        if fi != ti {
+                            weights[fi] += 4
+                            weights[ti] += 4
+                        }
+                    }
+                }
+            }
+        }
+        let scored: Vec<u64> = []
+        for i in 0..report.owners.len() {
+            let w = std.num.min(weights[i], 999999u64)
+            scored.push((999999u64 - w) * 1000000u64 + i)
+        }
+        scored.sort()
+        let keep = std.num.min(48u64, scored.len())
+        for k in 0..keep { picked_owners.push(scored[k] % 1000000u64) }
+        picked_owners.sort()
+    }
     let file_to_cap: Map<str,u64> = Map.new()
     let nodes: Vec<MapNode> = []
-    let cap_limit = std.num.min(48u64,report.owners.len())
-    for i in 0..cap_limit {
-        let o = report.owners[i]
-        file_to_cap.insert(o.canonical_path.clone(),i)
-        for p in o.peers { file_to_cap.insert(p.clone(),i) }
+    for ni in 0..picked_owners.len() {
+        let o = report.owners[picked_owners[ni]]
+        file_to_cap.insert(o.canonical_path.clone(), ni)
+        for p in o.peers { file_to_cap.insert(p.clone(), ni) }
         nodes.push(MapNode { id:"cap-${o.capability}",capability:o.capability.clone(),path:o.canonical_path.clone(),
             status:o.status.clone(),symbols:o.symbol_count,peers:o.peers.len() })
     }

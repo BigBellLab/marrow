@@ -64,8 +64,9 @@ pub fn source_text(path: str) -> bool {
     let name = pieces[pieces.len()-1]
     let parts = name.split(".")
     one_of(name,["makefile","dockerfile","cmakelists.txt"]) ||
-        (parts.len() > 1 && one_of(parts[parts.len()-1],["blood","ts","js","mjs","tsx","jsx","cjs","mts","rs","py","md",
-        "mdx","sql","json","toml","yml","yaml","c","cpp","h","hpp","css","html","xml","ps1","cmd","sh","txt","csv","ini"]))
+        (parts.len() > 1 && one_of(parts[parts.len()-1],["blood","ts","js","mjs","tsx","jsx","cjs","mts","rs","py",
+        "go","java","cs","swift","kt","kts","md","mdx","sql","json","toml","yml","yaml",
+        "c","cc","cpp","cxx","h","hh","hpp","hxx","css","html","xml","ps1","cmd","sh","txt","csv","ini"]))
 }
 
 priv struct TreeIndex {

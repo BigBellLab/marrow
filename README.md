@@ -50,11 +50,11 @@ AI coding agents lose architectural memory between sessions, re-read entire repo
 
 Marrow solves all five deterministically on your machine:
 
-1. **8-Language Structural Code Graph** — Incremental, local structural parsing across **BLOOD, TypeScript/JavaScript, Rust, Python, SQL, Markdown, JSON/TOML/YAML, and C/C++** (`symbols`, `calls`, `callers`, `references`, `trace`, `tests`) with explicit parser-gap reporting.
-2. **Canonical Ownership Guard** — Automatically maps canonical owners per capability across your repo. Before creating any new module, agents run `marrow owner-check <path>` and receive an immediate `duplicate-warning` pointing to the existing canonical owner instead of bolting on a duplicate.
-3. **Context-Diet Task Brief Packs** — Compiles minimal whole-file task packs (`marrow pack "<task>"`) using graph neighbors, linked tests, active decisions, and historical precision — paired with an explicit **Named Omission Manifest** and measured token-savings receipt (typically saving 75–97% of workspace bytes without mid-file truncation).
+1. **13+ Language Structural Code Graph + Import/Alias Resolution** — Incremental, local structural parsing across **BLOOD, TypeScript/JavaScript (JSX/TSX + `import * as` namespace tracking), Rust, Python (`import mod as`), Go (packages & aliases), Java, C#, Kotlin, Swift, C/C++, SQL, Markdown, and JSON/TOML/YAML** (`symbols`, `calls`, `callers`, `references`, `trace`, `tests`), with real `.gitignore` walking (including negation and nested `.gitignore`), IDE-grade scored fuzzy search (`aplyev` -> `apply_event`), and explicit parser-gap reporting.
+2. **Canonical Ownership + Semantic Pre-Write Guard** — Automatically maps canonical owners per capability across your repo. Before creating any new file, agents check `marrow owner-check <path>` — and Marrow's native `pre-write` hook also inspects the proposed file's **defined symbols and internal call neighborhood in memory** to catch renamed bolt-on duplicates (e.g., `traffic_director.ts` defining `routeJob` or calling the same 3+ internal targets as `router.ts`) *before a single byte hits disk*.
+3. **Context-Diet Task Brief Packs & $O(1)$ Incremental Refresh** — Compiles minimal whole-file task packs (`marrow pack "<task>"`) using graph neighbors, linked tests, active decisions, and historical precision — paired with an explicit **Named Omission Manifest** and measured token-savings receipt (typically saving 75–97% of workspace bytes without mid-file truncation). After edits, `marrow hook post-edit` runs an **$O(1)$ single-file refresh** without re-walking the repo tree.
 4. **Lean Memory Split & Multi-Harness Coordination** — Separates **auto-captured mechanical facts** (Git branch/commit/worktree, file deltas, test runs, reopened stale citations — zero approval friction) from **human-reviewed decisions** (propose-only from agents, distinct-reviewer `accept` / `reject` / `reverse`, crash-safe metadata-only `receipt` lookups). Adds live **multi-harness check-in, advisory soft file leases (with automatic TTL expiry), overlap detection, and zero-copy-paste handoffs**.
-5. **Native BLOOD GPU Desktop UI + Portable Transfer** — Built directly on BLOOD's official `pkg/ui` + `ui.app`: 1-click toggleable **Focus Graph** (click any caller or dependency to fly through your architecture with animated GPU pulses), **Hierarchical LOD Galaxy Constellation** (macro Bone & Crimson cluster dots shatter on zoom into tight crystalline file/symbol spheres with GPU-pulsing incoming Crimson & outgoing Gold call rays), **4-Tier Topology Map** (pure dependency-graph layering: Core -> Subsystems -> Pipeline -> Entrypoints, with drag-pan and wheel-zoom), **Workspace Telemetry** with diagonal hatched metric bars, 1-click **Review Inbox**, keyboard-only navigation, accessible list parity, and SHA-256 verified selective `export` / `import`.
+5. **Native BLOOD GPU Desktop UI + 1-Click Project Switcher** — Built directly on BLOOD's official `pkg/ui` + `ui.app`: 1-click toggleable **Focus Graph** (hub-ranked for large monorepos; click any caller or dependency to fly through your architecture with animated GPU pulses), **Hierarchical LOD Galaxy Constellation** (macro Bone & Crimson cluster dots shatter on zoom into tight crystalline file/symbol spheres with GPU-pulsing incoming Crimson & outgoing Gold call rays), **4-Tier Topology Map** (domain-neutral dependency-graph layering: `CORE` -> `SUBSYSTEMS` -> `PIPELINE` -> `ENTRYPOINTS`, with drag-pan and wheel-zoom), **1-Click Project Switcher** (`[ <project> ▾ ]` / `Ctrl+K`) to flip live between any initialized repo without relaunching, **Workspace Telemetry** with diagonal hatched metric bars, 1-click **Review Inbox**, keyboard-only navigation, accessible list parity, and SHA-256 verified selective `export` / `import`.
 
 ---
 
@@ -115,8 +115,8 @@ marrow pack "fix auth token refresh"
 # Prevent duplicate bolt-on modules before creating a file
 marrow owner-check src/new_router.ts
 
-# Navigate code across 8 languages
-marrow symbols router
+# Navigate code structurally across 13+ languages (with IDE-grade fuzzy search)
+marrow symbols rtjb
 marrow callers src/router.ts::routeJob
 marrow tests src/router.ts::routeJob
 
@@ -150,8 +150,8 @@ marrow setup all --apply --strict
 What `marrow setup --apply` wires automatically (using Marrow's native compiled `marrow hook` command — zero bash/Python/Node glue scripts, fails open silently on non-Marrow folders):
 - **MCP server (`mcp-agent`):** non-destructively merges `marrow` into `~/.claude.json`, `~/.codex/config.toml`, `~/.cursor/mcp.json`, or `~/.gemini/config/mcp_config.json` while preserving all existing servers and settings.
 - **`SessionStart` hook (`marrow hook session-start`):** auto-injects a compact live workspace brief (Git state, active accepted decisions, stale citations, active sibling sessions, latest handoff) at the start of every session.
-- **`PreToolUse` hook (`marrow hook pre-write`):** before a new file is created or edited, automatically checks the **Canonical Ownership Guard** (flags duplicate bolt-on files pointing to the canonical owner) and **active sibling soft leases**.
-- **`PostToolUse` / `afterFileEdit` hook (`marrow hook post-edit`):** incrementally refreshes the live index and mechanical facts after every edit and flags newly-stale decision citations.
+- **`PreToolUse` hook (`marrow hook pre-write`):** before a new file is created or edited, automatically checks the **Canonical Ownership & Semantic Overlap Guard** (flags both name collisions and renamed semantic/call-neighborhood duplicates pointing to the canonical owner) and **active sibling soft leases**.
+- **`PostToolUse` / `afterFileEdit` hook (`marrow hook post-edit`):** runs an **$O(1)$ single-file incremental refresh** of the live index and mechanical facts after every edit and flags newly-stale decision citations.
 - **`SKILL.md`:** installs the portable Marrow skill into the harness's skills directory.
 
 Add `--workspace` to write project-local configs instead of global user configs, or wire read-only MCP manually with `["mcp", "--project", "/path/to/repo"]`.
@@ -181,11 +181,11 @@ Package {
 
 ## Platform Support (`v0.1.0`)
 
-| Platform | CLI, Hooks & MCP | Crash-Safe Storage & OS SHA-256 | Native GPU Desktop UI (`marrow view`) | Verification Status |
+| Platform | CLI, Hooks & Live OS File Watch | Crash-Safe Storage & OS SHA-256 | Native GPU Desktop UI (`marrow view`) | Verification Status |
 |---|---|---|---|---|
-| **Windows x64** | Full + OS folder watch | Win32 `CreateFileW` + `BCrypt` | **BLOOD `pkg/ui` (Direct3D 12)** | Locally build/test/GPU-screenshot verified |
-| **macOS arm64** | Full + `post-edit` auto-refresh / `Ctrl+R` | POSIX `openat(O_NOFOLLOW)` + `CommonCrypto` | **BLOOD `pkg/ui` (Metal)** | Verified via GitHub Actions `macos-15` CI |
-| **Linux x86_64** | Full + `post-edit` auto-refresh / `Ctrl+R` | POSIX `openat(O_NOFOLLOW)` + `OpenSSL EVP` | **BLOOD `pkg/ui` (Vulkan / Wayland / X11)** | Verified via GitHub Actions `ubuntu-latest` CI |
+| **Windows x64** | Full + Win32 `FindFirstChangeNotificationW` | Win32 `CreateFileW` + `BCrypt` | **BLOOD `pkg/ui` (Direct3D 12)** | Locally build, 78-test, live-proof & GPU-screenshot verified |
+| **macOS arm64** | Full + native `kqueue` (`EVFILT_VNODE`) | POSIX `openat(O_NOFOLLOW)` + `CommonCrypto` | **BLOOD `pkg/ui` (Metal)** | Built & tested via GitHub Actions `macos-15` CI |
+| **Linux x86_64** | Full + native `inotify` | POSIX `openat(O_NOFOLLOW)` + `OpenSSL EVP` | **BLOOD `pkg/ui` (Vulkan / Wayland / X11)** | Built & tested via GitHub Actions `ubuntu-latest` CI |
 
 ---
 

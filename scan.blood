@@ -13,12 +13,112 @@ priv fn fingerprint_node(root: str, path: str) -> Node needs { FileReader } {
         digest:if source { hash.into_str() ?? "" } else { "" } }
 }
 
+// --- Real .gitignore parser & glob matcher (supports #, !, dir/, /anchored, *, **, ?) ---
+
+pub struct IgnoreRule {
+    pub prefix: str
+    pub pattern: str
+    pub negate: bool
+    pub dir_only: bool
+    pub anchored: bool
+}
+
+pub fn glob_match(pattern: str, text: str) -> bool {
+    let p_len = pattern.len()
+    let t_len = text.len()
+    let pi = 0u64
+    let ti = 0u64
+    let star_p = std.u64.MAX
+    let star_t = 0u64
+    let star_cross = false
+    while ti < t_len {
+        if pi < p_len && pattern.byte(pi) == '*' {
+            let dbl = pi + 1 < p_len && pattern.byte(pi + 1) == '*'
+            star_cross = dbl
+            pi += if dbl { 2 } else { 1 }
+            if dbl && pi < p_len && pattern.byte(pi) == '/' { pi += 1 }
+            star_p = pi
+            star_t = ti
+            continue
+        }
+        if pi < p_len && ((pattern.byte(pi) == '?' && text.byte(ti) != '/') || pattern.byte(pi) == text.byte(ti)) {
+            pi += 1
+            ti += 1
+            continue
+        }
+        if star_p != std.u64.MAX {
+            if !star_cross && text.byte(star_t) == '/' { return false }
+            star_t += 1
+            ti = star_t
+            pi = star_p
+            continue
+        }
+        return false
+    }
+    while pi < p_len && pattern.byte(pi) == '*' { pi += 1 }
+    pi == p_len
+}
+
+pub fn parse_gitignore(prefix: str, text: str) -> Vec<IgnoreRule> {
+    let out: Vec<IgnoreRule> = []
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let neg = false
+        if line.starts_with("!") {
+            neg = true
+            line = "${line[1..line.len()]}"
+        }
+        let dir_only = false
+        if line.ends_with("/") {
+            dir_only = true
+            while line.ends_with("/") { line = "${line[0..line.len()-1]}" }
+        }
+        if line.is_empty() { continue }
+        let anchored = line.starts_with("/")
+        if anchored { line = "${line[1..line.len()]}" }
+        if line.contains("/") { anchored = true }
+        if line.is_empty() { continue }
+        out.push(IgnoreRule {
+            prefix: prefix.clone(),
+            pattern: std.text.ascii_lower_str(line),
+            negate: neg,
+            dir_only: dir_only,
+            anchored: anchored,
+        })
+    }
+    out
+}
+
+pub fn is_gitignored(rules: Vec<IgnoreRule>, rel_path: str, is_dir: bool) -> bool {
+    if rules.is_empty() { return false }
+    let low = std.text.ascii_lower_str(rel_path)
+    let base_low = file_title(low)
+    let ignored = false
+    for r in rules {
+        if r.dir_only && !is_dir { continue }
+        let matched = if r.prefix.is_empty() {
+            if r.anchored { glob_match(r.pattern, low) }
+            else { glob_match(r.pattern, base_low) || glob_match(r.pattern, low) }
+        } else {
+            let pre = "${std.text.ascii_lower_str(r.prefix)}/"
+            if !low.starts_with(pre) { continue }
+            let sub = low[pre.len()..low.len()]
+            if r.anchored { glob_match(r.pattern, sub) }
+            else { glob_match(r.pattern, base_low) || glob_match(r.pattern, sub) }
+        }
+        if matched { ignored = !r.negate }
+    }
+    ignored
+}
+
 priv struct ScanContext {
     base: Tree
     names: Map<str,u64>
     dirty: Set<str>
     sweep: bool
     examined: u64 = 0
+    ignore_rules: Vec<IgnoreRule> = []
 }
 
 priv fn visit_folder(root: str, relative: str, mut pending: Vec<str>, mut tree: Tree, mut plan: ScanContext)
@@ -40,6 +140,16 @@ priv fn visit_folder(root: str, relative: str, mut pending: Vec<str>, mut tree: 
         return
     }
     tree.folders += 1
+    // Load local .gitignore rules for this directory (read-only, stays inside repo)
+    let gi_path = "$folder/.gitignore"
+    if std.sys.Fs.exists(gi_path) ?? false {
+        let gi_raw: Option<str> = try std.sys.Fs.read_text(gi_path)
+        if gi_raw is .Some(gi_txt) {
+            for r in parse_gitignore(relative, gi_txt) {
+                plan.ignore_rules.push(r.clone())
+            }
+        }
+    }
     for entry in entries {
         let name = entry.name
         if std.text.ascii_lower_str(name) == ".git" {
@@ -51,10 +161,14 @@ priv fn visit_folder(root: str, relative: str, mut pending: Vec<str>, mut tree: 
         match entry.kind {
             .Symlink => tree.paths.push(Node { path:path.clone(),state:"link" }),
             .Dir => {
-                if generated(name) { tree.paths.push(Node { path:path.clone(),state:"excluded" }) }
-                else { pending.push(path.clone()) }
+                if generated(name) || is_gitignored(plan.ignore_rules, path, true) {
+                    tree.paths.push(Node { path:path.clone(),state:"excluded" })
+                } else { pending.push(path.clone()) }
             },
             .File => {
+                if std.text.ascii_lower_str(name) != ".gitignore" && is_gitignored(plan.ignore_rules, path, false) {
+                    continue
+                }
                 if !refresh_needed(path,plan.sweep,plan.dirty) {
                     if plan.names.lookup(path) is .Some(i) {
                         let old = plan.base.paths[i]

@@ -72,8 +72,8 @@ priv fn relative_module(from: str, spec: str, files: Set<str>) -> Option<str> {
         if files.contains(ts) { results.push(move ts) }
         let tsx = "${base[0..base.len()-3]}.tsx"
         if files.contains(tsx) { results.push(move tsx) }
-    } else if !base.ends_with(".ts") && !base.ends_with(".tsx") && !base.ends_with(".rs") && !base.ends_with(".py") {
-        for suffix in [".ts",".tsx",".js",".jsx",".mjs",".cjs",".rs","/mod.rs",".py","/__init__.py","/index.ts","/index.tsx","/index.js"] {
+    } else if !base.ends_with(".ts") && !base.ends_with(".tsx") && !base.ends_with(".rs") && !base.ends_with(".py") && !base.ends_with(".go") {
+        for suffix in [".ts",".tsx",".js",".jsx",".mjs",".cjs",".rs","/mod.rs",".py","/__init__.py","/index.ts","/index.tsx","/index.js",".go"] {
             if files.contains("$base$suffix") { results.push("$base$suffix") }
         }
     }
@@ -93,15 +93,52 @@ priv fn lookup_spot(source: ParsedUnit, r: Resolution, name: str) -> Option<u64>
         if name.contains(".") { return r.names.lookup(qualified) }
         return .None
     }
+    if source.scope != "" && !source.blood {
+        let pkg_key = "pkg/${source.scope}::$name"
+        if !r.ambiguous.contains(pkg_key) {
+            if r.names.lookup(pkg_key) is .Some(id) { return .Some(id) }
+        }
+    }
     if source.path.ends_with(".sql") {
         let sql_key = "sql/$name"
         if !r.ambiguous.contains(sql_key) {
             if r.names.lookup(sql_key) is .Some(id) { return .Some(id) }
         }
     }
+    // Namespace / module-alias dotted calls: e.g. `ns.routeJob` from `import * as ns from './router'`
+    // or Go package calls `router.RouteJob` from `import "pkg/router"`!
+    if name.contains(".") {
+        let parts = name.split(".")
+        if parts.len() == 2 {
+            let ns_alias = parts[0]
+            let member = parts[1]
+            let found_ns: Option<u64> = .None
+            for spec in source.imports {
+                if spec.name != "*" || spec.alias != ns_alias { continue }
+                if relative_module(source.path, spec.source, r.files) is .Some(path) {
+                    let key = "export/$path::$member"
+                    if !r.ambiguous.contains(key) {
+                        if r.names.lookup(key) is .Some(n) {
+                            if found_ns.is_some() { return .None }
+                            found_ns = .Some(n)
+                        }
+                    }
+                } else {
+                    let pkg_key = "pkg/${spec.source}::$member"
+                    if !r.ambiguous.contains(pkg_key) {
+                        if r.names.lookup(pkg_key) is .Some(n) {
+                            if found_ns.is_some() { return .None }
+                            found_ns = .Some(n)
+                        }
+                    }
+                }
+            }
+            if found_ns.is_some() { return found_ns }
+        }
+    }
     let found: Option<u64> = .None
     for spec in source.imports {
-        if spec.alias != name { continue }
+        if spec.name == "*" || spec.alias != name { continue }
         if !found.is_none() { return .None }
         let .Some(path) = relative_module(source.path,spec.source,r.files) else { return .None }
         let key = "export/$path::${spec.name}"
@@ -142,8 +179,9 @@ pub fn link_units(units: Vec<ParsedUnit>) -> CodeGraph fails { Problem } {
                 declare(mut r,"ns/${u.scope}.${d.name}",i)
             } else if u.path.ends_with(".sql") && d.visible {
                 declare(mut r,"sql/${d.name}",i)
-            } else if d.visible {
-                declare(mut r,"export/${u.path}::${d.name}",i)
+            } else {
+                if u.scope != "" { declare(mut r,"pkg/${u.scope}::${d.name}",i) }
+                if d.visible { declare(mut r,"export/${u.path}::${d.name}",i) }
             }
         }
     }

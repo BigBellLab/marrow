@@ -16,12 +16,17 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifdef __APPLE__
 #include <CommonCrypto/CommonDigest.h>
+#include <sys/event.h>
 #else
 #include <openssl/evp.h>
+#ifdef __linux__
+#include <sys/inotify.h>
+#endif
 #endif
 
 typedef struct {
@@ -182,9 +187,170 @@ done:
     return res;
 }
 
+// Native folder watching (parity with the Windows FindFirstChangeNotification backend):
+// `mrw_subscribe(path)` watches the PARENT folder of `path` so any file created, edited, renamed
+// or deleted in that folder flips `mrw_changed` to 1. A directory that disappears returns -1 so
+// the monitor schedules a full recovery sweep and re-attaches.
+#if defined(__APPLE__) || defined(__linux__)
+static int mrw_parent_len(const uint8_t *path, size_t n, size_t *out) {
+    size_t k = n;
+    while (k > 1 && path[k - 1] == '/') k--;
+    while (k > 0 && path[k - 1] != '/') k--;
+    if (k == 0) return -1;
+    *out = (k == 1) ? 1 : k - 1;
+    return 0;
+}
+#endif
+
+#ifdef __APPLE__
+#define MRW_MAX_WATCH_FILES 64
+
+typedef struct {
+    int kq;
+    int dir_fd;
+    int nfiles;
+    int files[MRW_MAX_WATCH_FILES];
+} MrwPosixWatch;
+
+static void mrw_watch_free(MrwPosixWatch *w) {
+    if (!w) return;
+    for (int i = 0; i < w->nfiles; i++) close(w->files[i]);
+    if (w->kq >= 0) close(w->kq);
+    if (w->dir_fd >= 0) close(w->dir_fd);
+    free(w);
+}
+
+uint64_t mrw_subscribe(const uint8_t *path, size_t n) {
+    size_t dl = 0;
+    if (mrw_parent_len(path, n, &dl) != 0) return 0;
+    int dfd = open_nofollow_walk(path, dl, 1, NULL);
+    if (dfd < 0) return 0;
+    int kq = kqueue();
+    if (kq < 0) { close(dfd); return 0; }
+    MrwPosixWatch *w = calloc(1, sizeof(*w));
+    if (!w) { close(kq); close(dfd); return 0; }
+    w->kq = kq;
+    w->dir_fd = dfd;
+    struct kevent ev;
+    EV_SET(&ev, dfd, EVFILT_VNODE, EV_ADD | EV_CLEAR,
+        NOTE_WRITE | NOTE_EXTEND | NOTE_ATTRIB | NOTE_LINK | NOTE_RENAME | NOTE_DELETE | NOTE_REVOKE, 0, NULL);
+    if (kevent(kq, &ev, 1, NULL, 0, NULL) != 0) { mrw_watch_free(w); return 0; }
+    // A directory vnode only reports entries being added or removed. Watch each regular child
+    // too (bounded) so in-place edits are seen; the periodic recovery sweep covers the rest.
+    int dupfd = dup(dfd);
+    DIR *dir = dupfd >= 0 ? fdopendir(dupfd) : NULL;
+    if (dir) {
+        rewinddir(dir);
+        struct dirent *ent;
+        while (w->nfiles < MRW_MAX_WATCH_FILES && (ent = readdir(dir)) != NULL) {
+            const char *nm = ent->d_name;
+            if (nm[0] == '.' && (nm[1] == 0 || (nm[1] == '.' && nm[2] == 0))) continue;
+            int ffd = openat(dfd, nm, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+            if (ffd < 0) continue;
+            struct stat st;
+            if (fstat(ffd, &st) != 0 || !S_ISREG(st.st_mode)) { close(ffd); continue; }
+            EV_SET(&ev, ffd, EVFILT_VNODE, EV_ADD | EV_CLEAR,
+                NOTE_WRITE | NOTE_EXTEND | NOTE_ATTRIB | NOTE_RENAME | NOTE_DELETE | NOTE_REVOKE, 0, NULL);
+            if (kevent(kq, &ev, 1, NULL, 0, NULL) != 0) { close(ffd); continue; }
+            w->files[w->nfiles++] = ffd;
+        }
+        closedir(dir);
+    } else if (dupfd >= 0) {
+        close(dupfd);
+    }
+    return (uint64_t)(uintptr_t)w;
+}
+
+int32_t mrw_changed(uint64_t token) {
+    MrwPosixWatch *w = (MrwPosixWatch *)(uintptr_t)token;
+    if (!w || w->kq < 0) return -1;
+    struct timespec zero = { 0, 0 };
+    int changed = 0;
+    for (;;) {
+        struct kevent evs[16];
+        int got = kevent(w->kq, NULL, 0, evs, 16, &zero);
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (got == 0) break;
+        for (int i = 0; i < got; i++) {
+            if (evs[i].flags & EV_ERROR) return -1;
+            if (evs[i].ident == (uintptr_t)w->dir_fd &&
+                (evs[i].fflags & (NOTE_DELETE | NOTE_REVOKE | NOTE_RENAME))) return -1;
+            changed = 1;
+        }
+    }
+    return changed;
+}
+
+void mrw_unsubscribe(uint64_t token) {
+    mrw_watch_free((MrwPosixWatch *)(uintptr_t)token);
+}
+#elif defined(__linux__)
+typedef struct {
+    int ifd;
+    int wd;
+} MrwPosixWatch;
+
+uint64_t mrw_subscribe(const uint8_t *path, size_t n) {
+    size_t dl = 0;
+    if (mrw_parent_len(path, n, &dl) != 0) return 0;
+    char clean[PATH_MAX];
+    int fd = open_nofollow_walk(path, dl, 1, clean);
+    if (fd < 0) return 0;
+    close(fd);
+    int ifd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (ifd < 0) return 0;
+    int wd = inotify_add_watch(ifd, clean,
+        IN_MODIFY | IN_CLOSE_WRITE | IN_ATTRIB | IN_MOVED_FROM | IN_MOVED_TO | IN_CREATE | IN_DELETE |
+        IN_DELETE_SELF | IN_MOVE_SELF | IN_ONLYDIR);
+    if (wd < 0) { close(ifd); return 0; }
+    MrwPosixWatch *w = calloc(1, sizeof(*w));
+    if (!w) { close(ifd); return 0; }
+    w->ifd = ifd;
+    w->wd = wd;
+    return (uint64_t)(uintptr_t)w;
+}
+
+int32_t mrw_changed(uint64_t token) {
+    MrwPosixWatch *w = (MrwPosixWatch *)(uintptr_t)token;
+    if (!w || w->ifd < 0) return -1;
+    uint8_t buf[4096] __attribute__((aligned(__alignof__(struct inotify_event))));
+    int changed = 0;
+    for (;;) {
+        ssize_t got = read(w->ifd, buf, sizeof(buf));
+        if (got < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (got == 0) break;
+        size_t off = 0;
+        while (off + sizeof(struct inotify_event) <= (size_t)got) {
+            const struct inotify_event *ev = (const struct inotify_event *)(buf + off);
+            if (ev->mask & (IN_DELETE_SELF | IN_MOVE_SELF | IN_IGNORED | IN_Q_OVERFLOW)) return -1;
+            changed = 1;
+            off += sizeof(struct inotify_event) + ev->len;
+        }
+    }
+    return changed;
+}
+
+void mrw_unsubscribe(uint64_t token) {
+    MrwPosixWatch *w = (MrwPosixWatch *)(uintptr_t)token;
+    if (!w) return;
+    if (w->ifd >= 0) {
+        if (w->wd >= 0) inotify_rm_watch(w->ifd, w->wd);
+        close(w->ifd);
+    }
+    free(w);
+}
+#else
 uint64_t mrw_subscribe(const uint8_t *path, size_t n) { (void)path; (void)n; return 0; }
 int32_t mrw_changed(uint64_t token) { (void)token; return 0; }
 void mrw_unsubscribe(uint64_t token) { (void)token; }
+#endif
 
 uint64_t mrw_pin_directory(const uint8_t *path, size_t n, uint64_t *identity, size_t fields) {
     if (fields != 2) return 0;

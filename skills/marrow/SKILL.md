@@ -1,6 +1,6 @@
 ---
 name: marrow
-description: Set up and use Marrow (https://github.com/BigBellLab/marrow) for live workspace intelligence, 8-language structural code navigation, canonical ownership checks, Context-Diet minimal brief packs, multi-harness coordination (soft file leases and handoffs), and crash-safe project memory. Use whenever asked to set up Marrow from GitHub, orient on a codebase, check canonical owners before creating files, coordinate across AI harnesses (Claude Code, Codex, Antigravity, Cursor), or preserve verified handoffs.
+description: Set up and use Marrow (https://github.com/BigBellLab/marrow) for live workspace intelligence, 13+ language structural code navigation with fuzzy search and .gitignore awareness, canonical ownership and semantic duplicate checks, Context-Diet minimal brief packs, multi-harness coordination (soft file leases and handoffs), and crash-safe project memory. Use whenever asked to set up Marrow from GitHub, orient on a codebase, check canonical owners before creating files, coordinate across AI harnesses (Claude Code, Codex, Antigravity, Cursor), or preserve verified handoffs.
 ---
 
 # Marrow
@@ -108,15 +108,16 @@ Do **not** treat Marrow as a once-per-session note dump. Use it continuously whi
 4. **Run the Canonical Ownership Guard BEFORE creating any new file or module:**
    - CLI: `marrow owner-check <proposed/relative/path>`
    - MCP: `marrow_workspace_v1({ "mode": "owner-check", "query": "<proposed/relative/path>" })`
-   - If Marrow returns `duplicate-warning`, **stop and extend the existing canonical owner** (or propose an explicit replacement decision) instead of creating a parallel bolt-on file.
+   - Note: When Marrow's `pre-write` hook is wired via `marrow setup`, it also checks your proposed file's **defined symbols and internal call neighborhood** in memory to catch renamed bolt-on duplicates before writing to disk.
+   - If Marrow returns `duplicate-warning` or `semantic-overlap`, **stop and extend the existing canonical owner** (or propose an explicit replacement decision) instead of creating a parallel bolt-on file.
 
-5. **Navigate code structurally across 8 languages (BLOOD, TypeScript/JavaScript, Rust, Python, SQL, Markdown, JSON/TOML/YAML, C/C++):**
-   - `marrow symbols [query]` — find definitions
-   - `marrow calls <symbol>` / `marrow callers <symbol>` — inspect call edges (use `path/file.ts::symbol` to disambiguate identical names)
+5. **Navigate code structurally across 13+ languages (BLOOD, TypeScript/JavaScript/JSX/TSX, Rust, Python, Go, Java, C#, Kotlin, Swift, C/C++, SQL, Markdown, JSON/TOML/YAML) with `.gitignore` awareness & IDE fuzzy search:**
+   - `marrow symbols [query]` — find definitions (supports fuzzy queries like `aplyev` -> `apply_event`)
+   - `marrow calls <symbol>` / `marrow callers <symbol>` — inspect call edges including TS `import * as`, Python `import mod as`, and Go package aliases (use `path/file.ts::symbol` to disambiguate identical names)
    - `marrow references <symbol>` / `marrow trace <symbol>` / `marrow tests <symbol>` — trace callers and covering tests
 
 6. **Keep mechanical facts fresh mid-session (zero approval friction):**
-   - After edits: `marrow refresh` (updates incremental index + auto-captures Git, file-edit, and stale-citation facts).
+   - After edits: `marrow hook post-edit` automatically runs an **$O(1)$ single-file incremental refresh** (or run `marrow refresh` manually to sweep Git, file-edit, and stale-citation facts).
    - After running tests: `marrow record-test passed|failed <exit-code> "<command>" "touched/file.ts"` (or `marrow_observe_v1`).
    - Check auto-distilled recurring rules: `marrow rules`.
 
@@ -160,7 +161,7 @@ Run commands directly inside any initialized repository, or target another proje
 
 | Goal | CLI (inside repo or with `--project <path\|id>`) | MCP Tool & Mode |
 |---|---|---|
-| Initialize repo | `marrow init [path] [--name <id>]` | *(CLI one-time setup)* |
+| Initialize / list projects | `marrow init [path] [--name <id>]` | `marrow_projects_v1` `action="list"\|"init"` |
 | Orient ("Where we left off") | `marrow brief` | `marrow_workspace_v1` `mode="brief"` |
 | Incremental refresh + Git/edit facts | `marrow refresh` | *(CLI)* |
 | Context-Diet minimal pack | `marrow pack "<task>"` | `marrow_workspace_v1` `mode="pack"` |
@@ -176,5 +177,5 @@ Run commands directly inside any initialized repository, or target another proje
 | Portable export / verify / import | `marrow export [topics]` / `marrow import-check` / `marrow import` | *(CLI)* |
 | Auto-wire MCP, hooks & skill | `marrow setup <claude\|codex\|cursor\|antigravity\|all> [--apply]` | *(CLI one-time wiring)* |
 | Native agent lifecycle hooks | `marrow hook <session-start\|pre-write\|post-edit> --client <...>` | *(Hook lifecycle)* |
-| Open Native GPU Desktop UI | `marrow view [map\|galaxy\|topology\|notes\|inbox\|dashboard\|timeline\|code\|files]` | *(BLOOD `pkg/ui` GPU UI)* |
+| Open Native GPU Desktop UI | `marrow view [map\|galaxy\|topology\|notes\|inbox\|dashboard\|timeline\|code\|files]` (1-click Project Switcher via `[ <project> ▾ ]` / `Ctrl+K`) | *(BLOOD `pkg/ui` GPU UI)* |
 | Zero-discovery pinned read | `marrow connect <profile> <sha256> [mode [q]]` | *(CLI)* |

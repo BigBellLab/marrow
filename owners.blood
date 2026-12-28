@@ -196,6 +196,122 @@ pub fn check_proposed_owner(project: str, tree: Tree, graph: CodeGraph, proposed
         matching_owners:[] }
 }
 
+// Semantic + call-neighborhood duplicate check for newly proposed files:
+// catches renamed duplicates (e.g. `traffic_director.ts` defining `routeJob` or importing/calling
+// the same 3+ internal targets as `router.ts`) BEFORE a single byte is written to disk!
+pub fn check_proposed_owner_with_content(
+    project: str,
+    tree: Tree,
+    graph: CodeGraph,
+    proposed: str,
+    proposed_content: str
+) -> OwnerCheck fails { Problem } {
+    let base = check_proposed_owner(project, tree, graph, proposed)?
+    if base.verdict != "allow" || proposed_content.trim().is_empty() { return base }
+    let clean = base.proposed.clone()
+    let zero_hash = "0000000000000000000000000000000000000000000000000000000000000000"
+    let parsed_opt: Option<ParsedUnit> = try parse_unit(clean, zero_hash, proposed_content)
+    let .Some(unit) = parsed_opt else { return base }
+
+    let generic_syms: Vec<str> = ["main","init","run","new","get","set","read","write","parse","build","test","check","open","close","start","stop"]
+    let prop_defs: Set<str> = Set.new()
+    let prop_calls: Set<str> = Set.new()
+    for d in unit.definitions {
+        if d.kind == "test" { continue }
+        let dl = std.text.lower(d.name)
+        if dl.len() >= 4 && !one_of(dl, generic_syms) { prop_defs.insert(move dl) }
+        for req in d.requests {
+            let parts = req.name.split(".")
+            let leaf = std.text.lower(parts[parts.len() - 1])
+            if leaf.len() >= 4 && !one_of(leaf, generic_syms) { prop_calls.insert(move leaf) }
+        }
+    }
+    for imp in unit.imports {
+        let il = std.text.lower(imp.name)
+        if il != "*" && il.len() >= 4 && !one_of(il, generic_syms) { prop_calls.insert(move il) }
+    }
+    if prop_defs.is_empty() && prop_calls.len() < 3 { return base }
+
+    let report = build_owner_report(project, tree, graph, "")
+    let file_to_owner: Map<str,u64> = Map.new()
+    for oi in 0..report.owners.len() {
+        let o = report.owners[oi]
+        file_to_owner.insert(o.canonical_path.clone(), oi)
+        for p in o.peers { file_to_owner.insert(p.clone(), oi) }
+    }
+
+    let owner_def_hits: Vec<Vec<str>> = []
+    let owner_call_hits: Vec<Vec<str>> = []
+    for _ in 0..report.owners.len() {
+        owner_def_hits.push([])
+        owner_call_hits.push([])
+    }
+    for sp in graph.spots {
+        if sp.kind == "test" { continue }
+        let .Some(oi) = file_to_owner.lookup(sp.file) else { continue }
+        let sl = std.text.lower(sp.label)
+        if prop_defs.contains(sl) && !owner_def_hits[oi].contains(sp.label) {
+            owner_def_hits[oi].push(sp.label.clone())
+        }
+        for e in sp.outgoing {
+            let tgt = graph.spots[e.to].label
+            let tl = std.text.lower(tgt)
+            if prop_calls.contains(tl) && !owner_call_hits[oi].contains(tgt) {
+                owner_call_hits[oi].push(tgt.clone())
+            }
+        }
+    }
+
+    // Signal A: Direct duplicate symbol definition across a differently-named file!
+    let sym_matches: Vec<OwnerEntry> = []
+    let sym_names: Vec<str> = []
+    for oi in 0..report.owners.len() {
+        if !owner_def_hits[oi].is_empty() {
+            sym_matches.push(report.owners[oi].clone())
+            for s in owner_def_hits[oi] {
+                if sym_names.len() < 4 && !sym_names.contains(s) { sym_names.push(s.clone()) }
+            }
+        }
+    }
+    if !sym_matches.is_empty() {
+        let primary = sym_matches[0].canonical_path
+        let list = std.text.join(sym_names, ", ")
+        return OwnerCheck {
+            project: project.clone(), proposed: clean.clone(), normalized_capability: base.normalized_capability.clone(),
+            verdict: "duplicate-warning",
+            guidance: "Semantic duplicate detected: '$clean' defines symbol(s) [$list] already owned by $primary. Extend $primary or record an explicit replacement decision.",
+            matching_owners: move sym_matches,
+        }
+    }
+
+    // Signal B: Call/import neighborhood overlap (>= 3 shared internal callees and >= 55% of proposed calls)
+    let call_matches: Vec<OwnerEntry> = []
+    let call_names: Vec<str> = []
+    let prop_call_total = prop_calls.len()
+    if prop_call_total >= 3 {
+        for oi in 0..report.owners.len() {
+            let shared = owner_call_hits[oi].len()
+            if shared >= 3 && (shared * 100) / prop_call_total >= 55 {
+                call_matches.push(report.owners[oi].clone())
+                for s in owner_call_hits[oi] {
+                    if call_names.len() < 4 && !call_names.contains(s) { call_names.push(s.clone()) }
+                }
+            }
+        }
+    }
+    if !call_matches.is_empty() {
+        let primary = call_matches[0].canonical_path
+        let list = std.text.join(call_names, ", ")
+        return OwnerCheck {
+            project: project.clone(), proposed: clean.clone(), normalized_capability: base.normalized_capability.clone(),
+            verdict: "semantic-overlap",
+            guidance: "High dependency overlap: '$clean' invokes the same internal calls [$list] as canonical owner $primary. Check whether to extend $primary instead.",
+            matching_owners: move call_matches,
+        }
+    }
+    base
+}
+
 pub fn owners_answer(report: OwnerReport) -> Answer {
     let rows: Vec<Finding> = []
     for o in report.owners {

@@ -115,3 +115,48 @@ priv fn close_pair(words: Vec<Word>, pos: u64, open: str, close: str) -> u64 fai
     }
     fail Problem.BadRecord
 }
+
+// IDE-grade scored fuzzy matcher (exact, prefix, contiguous substring, camelCase/snake_case
+// word boundaries, consecutive runs, and shorter-candidate preference). Returns -1 on no match.
+pub fn fuzzy_score(query: str, target: str) -> i64 {
+    let q = std.text.ascii_lower_str(query.trim())
+    if q.is_empty() { return 0i64 }
+    let t = std.text.ascii_lower_str(target)
+    let ql = q.len()
+    let tl = t.len()
+    if ql > tl { return -1i64 }
+    if q == t { return 1000i64 }
+    if t.starts_with(q) { return 640i64 - (tl - ql).to_i64() }
+
+    let score = if t.contains(q) { 280i64 } else { 0i64 }
+    let qi = 0u64
+    let run = 0i64
+    let prev_ti = std.u64.MAX
+    for ti in 0..tl {
+        if qi >= ql { break }
+        if t.byte(ti) == q.byte(qi) {
+            score += 12i64
+            if prev_ti != std.u64.MAX && ti == prev_ti + 1 {
+                run += 1
+                score += 16i64 + run * 4i64
+            } else {
+                run = 0
+            }
+            // Boundary bonus: start of string, delimiter jump, or camelCase uppercase boundary
+            let is_boundary = if ti == 0 {
+                true
+            } else {
+                let pb = target.byte(ti - 1)
+                let cb = target.byte(ti)
+                let delim = pb == '/' || pb == '_' || pb == '-' || pb == '.' || pb == ':' || pb == ' '
+                let camel = cb >= 'A' && cb <= 'Z' && pb >= 'a' && pb <= 'z'
+                delim || camel
+            }
+            if is_boundary { score += 26i64 }
+            prev_ti = ti
+            qi += 1
+        }
+    }
+    if qi < ql { return -1i64 }
+    score - (tl / 3).to_i64()
+}

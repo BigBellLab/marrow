@@ -87,13 +87,46 @@ pub fn workspace_record(data: Observed, mode: str, query: str) -> Answer fails {
             a.results.push(summary_row(d.path,d.status,refs,file_title(d.path),change_summary(d),byline))
         }
     } else {
+        let hit_rows: Vec<Node> = []
+        let hit_scores: Vec<i64> = []
         for row in tree.paths {
             if mode == "gaps" && row.state == "source" { continue }
-            if needle != "" && !std.text.lower(row.path).contains(needle) { continue }
-            let refs: Vec<str> = [row.path.clone()]
-            if row.identity != "" { refs.push("File   ${row.identity}") }
-            if row.digest != "" { refs.push("SHA-256   ${row.digest}") }
-            a.results.push(summary_row(row.path,row.state,refs,file_title(row.path),node_summary(row),byline))
+            if needle != "" {
+                let s_base = fuzzy_score(needle, file_title(row.path))
+                let s_full = fuzzy_score(needle, row.path)
+                if s_base < 0 && s_full < 0 { continue }
+                let best = if s_base >= s_full { s_base + 20i64 } else { s_full }
+                hit_rows.push(row.clone())
+                hit_scores.push(best)
+            } else {
+                hit_rows.push(row.clone())
+                hit_scores.push(0i64)
+            }
+        }
+        if needle != "" && hit_rows.len() > 1 {
+            let used = Vec.filled<bool>(hit_rows.len(), false)
+            for _ in 0..hit_rows.len() {
+                let bi = 0u64
+                let have = false
+                for k in 0..hit_rows.len() {
+                    if used[k] { continue }
+                    if !have || hit_scores[k] > hit_scores[bi] { bi = k; have = true }
+                }
+                if !have { break }
+                used[bi] = true
+                let row = hit_rows[bi]
+                let refs: Vec<str> = [row.path.clone()]
+                if row.identity != "" { refs.push("File   ${row.identity}") }
+                if row.digest != "" { refs.push("SHA-256   ${row.digest}") }
+                a.results.push(summary_row(row.path,row.state,refs,file_title(row.path),node_summary(row),byline))
+            }
+        } else {
+            for row in hit_rows {
+                let refs: Vec<str> = [row.path.clone()]
+                if row.identity != "" { refs.push("File   ${row.identity}") }
+                if row.digest != "" { refs.push("SHA-256   ${row.digest}") }
+                a.results.push(summary_row(row.path,row.state,refs,file_title(row.path),node_summary(row),byline))
+            }
         }
     }
     a

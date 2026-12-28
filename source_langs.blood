@@ -10,6 +10,17 @@ priv fn is_ts_js(path: str) -> bool {
         low.ends_with(".js") || low.ends_with(".jsx") || low.ends_with(".mjs") || low.ends_with(".cjs")
 }
 
+priv fn is_c_cpp(path: str) -> bool {
+    let low = std.text.ascii_lower_str(path)
+    low.ends_with(".c") || low.ends_with(".cc") || low.ends_with(".cpp") || low.ends_with(".cxx") ||
+        low.ends_with(".h") || low.ends_with(".hh") || low.ends_with(".hpp") || low.ends_with(".hxx")
+}
+
+priv fn is_brace_oop(path: str) -> bool {
+    let low = std.text.ascii_lower_str(path)
+    low.ends_with(".java") || low.ends_with(".cs") || low.ends_with(".kt") || low.ends_with(".kts") || low.ends_with(".swift")
+}
+
 priv fn is_config_file(path: str) -> bool {
     let low = std.text.ascii_lower_str(path)
     low.ends_with(".json") || low.ends_with(".toml") || low.ends_with(".yaml") || low.ends_with(".yml")
@@ -177,10 +188,19 @@ priv fn scan_py_calls(code: str, line_num: u64, mut def: Definition) {
             if start > 0 && code.byte(start-1) == '.' { continue }
             if one_of(tok,["def","class","if","elif","else","for","while","return","assert","import","from","as","with","try","except","raise","pass","lambda","in","not","and","or","is","async","await","yield"]) { continue }
             if one_of(tok,["eval","exec","getattr","__import__"]) { def.dynamic += 1; continue }
+            // Capture dotted module-alias calls such as `r.route_job(...)`!
+            let full = tok.clone()
+            while i + 1 < code.len() && code.byte(i) == '.' && word_start(code.byte(i + 1)) {
+                i += 1
+                let seg_s = i
+                i += 1
+                while i < code.len() && word_part(code.byte(i)) { i += 1 }
+                full.push(".${code[seg_s..i]}")
+            }
             let p = i
             while p < code.len() && code.byte(p) == ' ' { p += 1 }
             if p < code.len() && code.byte(p) == '(' {
-                def.requests.push(TargetUse { name:move tok,line:line_num,invoked:true })
+                def.requests.push(TargetUse { name:move full,line:line_num,invoked:true })
             }
             continue
         }
@@ -234,6 +254,23 @@ priv fn parse_python_unit(source: str, mut unit: ParsedUnit) {
                     if simple_id(sym) && simple_id(alias) {
                         unit.imports.push(ImportedName { name:move sym,alias:move alias,source:mod_src.clone() })
                     }
+                }
+            }
+            continue
+        }
+        // Module imports: import pkg.mod as alias  OR  import mod
+        if trimmed.starts_with("import ") {
+            let rest = trimmed[7..trimmed.len()].trim()
+            for piece in rest.split(",") {
+                let item = piece.trim()
+                if item.is_empty() { continue }
+                let halves = item.split(" as ")
+                let raw_mod = halves[0].trim()
+                let segs = raw_mod.split(".")
+                let alias = if halves.len() == 2 { halves[1].trim() } else { segs[segs.len()-1].clone() }
+                if simple_id(alias) {
+                    let mod_src = "./${raw_mod.replace(".","/")}"
+                    unit.imports.push(ImportedName { name:"*",alias:move alias,source:move mod_src })
                 }
             }
             continue
@@ -469,4 +506,218 @@ priv fn try_ts_call_block(words: Vec<Word>, i: u64, mut unit: ParsedUnit) -> Opt
         return .Some(close_call+1)
     }
     .None
+}
+
+priv fn is_ascii_upper_start(s: str) -> bool {
+    !s.is_empty() && s.byte(0) >= 'A' && s.byte(0) <= 'Z'
+}
+
+// --- Go (.go) structural parser: package, imports (single & block), types, funcs, methods & tests ---
+priv fn parse_go_unit(words: Vec<Word>, mut unit: ParsedUnit) fails { Problem } {
+    let i = 0u64
+    while i < words.len() {
+        if is_word(words, i, "package") && i + 1 < words.len() && words[i + 1].name {
+            unit.scope = words[i + 1].text.clone()
+            i += 2
+            continue
+        }
+        if is_word(words, i, "import") {
+            if is_word(words, i + 1, "(") {
+                let close = close_pair(words, i + 1, "(", ")")?
+                let k = i + 2
+                while k < close {
+                    if words[k].name && k + 1 < close && words[k + 1].quoted {
+                        let alias = words[k].text.clone()
+                        let pkg = file_title(words[k + 1].text)
+                        if alias != "_" && alias != "." {
+                            unit.imports.push(ImportedName { name: "*", alias: move alias, source: move pkg })
+                        }
+                        k += 2
+                        continue
+                    }
+                    if words[k].quoted {
+                        let pkg = file_title(words[k].text)
+                        if simple_id(pkg) {
+                            unit.imports.push(ImportedName { name: "*", alias: pkg.clone(), source: move pkg })
+                        }
+                    }
+                    k += 1
+                }
+                i = close + 1
+                continue
+            }
+            if i + 2 < words.len() && words[i + 1].name && words[i + 2].quoted {
+                let alias = words[i + 1].text.clone()
+                let pkg = file_title(words[i + 2].text)
+                if alias != "_" && alias != "." {
+                    unit.imports.push(ImportedName { name: "*", alias: move alias, source: move pkg })
+                }
+                i += 3
+                continue
+            }
+            if i + 1 < words.len() && words[i + 1].quoted {
+                let pkg = file_title(words[i + 1].text)
+                if simple_id(pkg) {
+                    unit.imports.push(ImportedName { name: "*", alias: pkg.clone(), source: move pkg })
+                }
+                i += 2
+                continue
+            }
+        }
+        if is_word(words, i, "type") && i + 1 < words.len() && words[i + 1].name {
+            let tname = words[i + 1].text.clone()
+            unit.definitions.push(Definition { name: tname.clone(), kind: "type", line: words[i].line, visible: is_ascii_upper_start(tname) })
+            i += 2
+            continue
+        }
+        if is_word(words, i, "func") {
+            let p = i + 1
+            // Optional receiver: func (r *Router) Dispatch(...)
+            if is_word(words, p, "(") {
+                p = close_pair(words, p, "(", ")")? + 1
+            }
+            if p < words.len() && words[p].name {
+                let fname = words[p].text.clone()
+                let kind = if fname.starts_with("Test") || fname.starts_with("Benchmark") { "test" } else { "function" }
+                let item = Definition { name: fname.clone(), kind: move kind, line: words[i].line, visible: is_ascii_upper_start(fname) }
+                let start = p + 1
+                while start < words.len() && !is_word(words, start, "(") && !is_word(words, start, "{") { start += 1 }
+                if is_word(words, start, "(") { start = close_pair(words, start, "(", ")")? + 1 }
+                while start < words.len() && !is_word(words, start, "{") && !is_word(words, start, "func") { start += 1 }
+                if start < words.len() && is_word(words, start, "{") {
+                    let end = close_pair(words, start, "{", "}")?
+                    add_requests(words, p + 1, start + 1, end, mut item)
+                    unit.definitions.push(move item)
+                    i = end + 1
+                    continue
+                }
+                unit.definitions.push(move item)
+                i = p + 1
+                continue
+            }
+        }
+        i += 1
+    }
+}
+
+// --- Java / C# / Kotlin / Swift structural parser ---
+priv fn parse_brace_oop_unit(words: Vec<Word>, mut unit: ParsedUnit) fails { Problem } {
+    let i = 0u64
+    let next_test = false
+    while i < words.len() {
+        // Detect @Test, [Test], [Fact]
+        if is_word(words, i, "@") && i + 1 < words.len() && words[i + 1].name {
+            if std.text.lower(words[i + 1].text).contains("test") { next_test = true }
+            i += 2
+            continue
+        }
+        if is_word(words, i, "[") && i + 1 < words.len() && words[i + 1].name {
+            if one_of(words[i + 1].text, ["Test", "Fact", "Theory"]) { next_test = true }
+        }
+        if one_of(words[i].text, ["package", "namespace"]) && !words[i].quoted && i + 1 < words.len() && words[i + 1].name {
+            let line = words[i].line
+            let scope = ""
+            let k = i + 1
+            while k < words.len() && words[k].line == line && (words[k].name || is_word(words, k, ".")) {
+                scope.push(words[k].text)
+                k += 1
+            }
+            if !scope.is_empty() { unit.scope = move scope }
+            i = k
+            continue
+        }
+        if one_of(words[i].text, ["class", "interface", "struct", "enum", "record", "protocol", "object"]) &&
+            !words[i].quoted && i + 1 < words.len() && words[i + 1].name {
+            let exposed = i == 0 || !one_of(words[i - 1].text, ["private", "fileprivate"])
+            unit.definitions.push(Definition { name: words[i + 1].text.clone(), kind: "type", line: words[i].line, visible: exposed })
+            next_test = false
+            i += 2
+            continue
+        }
+        // Kotlin `fun` / Swift `func`
+        if one_of(words[i].text, ["fun", "func"]) && !words[i].quoted && i + 1 < words.len() && words[i + 1].name {
+            let fname = words[i + 1].text.clone()
+            let exposed = i == 0 || !one_of(words[i - 1].text, ["private", "fileprivate"])
+            let kind = if next_test || fname.starts_with("test") { "test" } else { "function" }
+            let item = Definition { name: move fname, kind: move kind, line: words[i].line, visible: exposed }
+            next_test = false
+            let start = i + 2
+            while start < words.len() && !is_word(words, start, "(") && !is_word(words, start, "{") { start += 1 }
+            if is_word(words, start, "(") { start = close_pair(words, start, "(", ")")? + 1 }
+            while start < words.len() && !is_word(words, start, "{") && !is_word(words, start, ";") && !one_of(words[start].text, ["fun", "func"]) { start += 1 }
+            if start < words.len() && is_word(words, start, "{") {
+                let end = close_pair(words, start, "{", "}")?
+                add_requests(words, i + 2, start + 1, end, mut item)
+                unit.definitions.push(move item)
+                i = end + 1
+                continue
+            }
+            unit.definitions.push(move item)
+            i = start + 1
+            continue
+        }
+        // Java / C# method declarations: <retType> <methodName>(...) { ... }
+        if i > 0 && words[i].name && is_word(words, i + 1, "(") &&
+            !one_of(words[i].text, ["if", "for", "while", "switch", "catch", "using", "lock", "synchronized", "return", "new", "throw", "sizeof", "typeof"]) &&
+            (words[i - 1].name || is_word(words, i - 1, ">") || is_word(words, i - 1, "]")) {
+            let close_p: Option<u64> = try close_pair(words, i + 1, "(", ")")
+            if close_p is .Some(cp) {
+                let b = cp + 1
+                while b < words.len() && (words[b].name || is_word(words, b, ",")) &&
+                    !is_word(words, b, "{") && !is_word(words, b, ";") { b += 1 }
+                if b < words.len() && is_word(words, b, "{") {
+                    let end_b: Option<u64> = try close_pair(words, b, "{", "}")
+                    if end_b is .Some(eb) {
+                        let fname = words[i].text.clone()
+                        let exposed = i < 2 || !is_word(words, i - 2, "private")
+                        let kind = if next_test || fname.starts_with("test") || fname.starts_with("Test") { "test" } else { "function" }
+                        let item = Definition { name: move fname, kind: move kind, line: words[i].line, visible: exposed }
+                        next_test = false
+                        add_requests(words, i + 1, b + 1, eb, mut item)
+                        unit.definitions.push(move item)
+                        i = eb + 1
+                        continue
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+// --- C++ / Headers (.cpp, .cc, .hpp, .h) structural parser ---
+priv fn parse_cpp_unit(words: Vec<Word>, mut unit: ParsedUnit) {
+    let i = 0u64
+    while i < words.len() {
+        if is_word(words, i, "namespace") && i + 1 < words.len() && words[i + 1].name {
+            unit.scope = words[i + 1].text.clone()
+            i += 2
+            continue
+        }
+        if one_of(words[i].text, ["class", "struct", "enum"]) && !words[i].quoted && i + 1 < words.len() && words[i + 1].name {
+            unit.definitions.push(Definition { name: words[i + 1].text.clone(), kind: "type", line: words[i].line, visible: true })
+            i += 2
+            continue
+        }
+        if i > 0 && words[i].name && is_word(words, i + 1, "(") &&
+            !one_of(words[i].text, ["if", "for", "while", "switch", "catch", "return", "sizeof", "decltype"]) &&
+            (words[i - 1].name || is_word(words, i - 1, "*") || is_word(words, i - 1, "&") || is_word(words, i - 1, ":")) {
+            let close_p: Option<u64> = try close_pair(words, i + 1, "(", ")")
+            if close_p is .Some(cp) {
+                let b = cp + 1
+                while b < words.len() && one_of(words[b].text, ["const", "noexcept", "override", "final"]) { b += 1 }
+                if b < words.len() && is_word(words, b, "{") {
+                    let end_b: Option<u64> = try close_pair(words, b, "{", "}")
+                    if end_b is .Some(eb) {
+                        let item = Definition { name: words[i].text.clone(), kind: "function", line: words[i].line, visible: true }
+                        add_requests(words, i + 1, b + 1, eb, mut item)
+                        unit.definitions.push(move item)
+                        i = eb + 1
+                        continue
+                    }
+                }
+            }
+        }
+        i += 1
+    }
 }

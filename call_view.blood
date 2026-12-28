@@ -54,16 +54,49 @@ pub fn code_answer(g: CodeGraph, mode: str, query: str, context: CodeContext) ->
     let seeds: Vec<u64> = []
     let visited: Set<u64> = Set.new()
     let path: Map<u64,CallLink> = Map.new()
+    if mode == "symbols" {
+        let scored_idx: Vec<u64> = []
+        let scored_val: Vec<i64> = []
+        for i in 0..g.spots.len() {
+            let node = g.spots[i]
+            if q == "" {
+                scored_idx.push(i)
+                scored_val.push(0i64)
+            } else {
+                let s_lbl = fuzzy_score(q, node.label)
+                let s_qual = fuzzy_score(q, "${node.file}::${node.label}")
+                let best = if s_lbl >= s_qual { s_lbl + 25i64 } else { s_qual }
+                if s_lbl < 0 && s_qual < 0 { continue }
+                scored_idx.push(i)
+                scored_val.push(best)
+            }
+        }
+        // Rank fuzzy hits descending by score when a query was supplied
+        if q != "" && scored_idx.len() > 1 {
+            let used = Vec.filled<bool>(scored_idx.len(), false)
+            for _ in 0..scored_idx.len() {
+                let bi = 0u64
+                let have = false
+                for k in 0..scored_idx.len() {
+                    if used[k] { continue }
+                    if !have || scored_val[k] > scored_val[bi] { bi = k; have = true }
+                }
+                if !have { break }
+                used[bi] = true
+                answer.results.push(as_finding(g, scored_idx[bi], path, inverse))
+            }
+        } else {
+            for idx in scored_idx { answer.results.push(as_finding(g, idx, path, inverse)) }
+        }
+        return answer
+    }
     for i in 0..g.spots.len() {
         let node = g.spots[i]
         let qualified = "${node.file}::${node.label}"
-        let found = if mode == "symbols" { q == "" || std.text.lower(qualified).contains(std.text.lower(q)) }
-            else { qualified == q || node.label == q || (node.symbol != "" && node.symbol == q) }
+        let found = qualified == q || node.label == q || (node.symbol != "" && node.symbol == q)
         if !found { continue }
         seeds.push(i)
-        if mode == "symbols" { answer.results.push(as_finding(g,i,path,inverse)) }
     }
-    if mode == "symbols" { return answer }
     if seeds.is_empty() { fail Problem.NoMatch }
     if seeds.len() != 1 {
         answer.trust.push(" More than one definition. Select an exact file::name to traverse.")

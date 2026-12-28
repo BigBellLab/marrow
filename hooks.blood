@@ -7,6 +7,7 @@ namespace marrow
 pub struct HookInput {
     pub cwd: str = ""
     pub file_path: str = ""
+    pub content: str = ""
     pub tool_name: str = ""
     pub session_id: str = ""
 }
@@ -28,6 +29,17 @@ priv fn strip_utf8_bom(raw: str) -> str {
         return "${raw[3..raw.len()]}"
     }
     raw.clone()
+}
+
+priv fn extract_file_and_content(obj: std.json.Value, mut out: HookInput) {
+    if out.file_path.is_empty() { out.file_path = json_str_field(obj, "file_path") }
+    if out.file_path.is_empty() { out.file_path = json_str_field(obj, "path") }
+    if out.file_path.is_empty() { out.file_path = json_str_field(obj, "Path") }
+    if out.file_path.is_empty() { out.file_path = json_str_field(obj, "target_file") }
+    if out.file_path.is_empty() { out.file_path = json_str_field(obj, "TargetFile") }
+    if out.content.is_empty() { out.content = json_str_field(obj, "content") }
+    if out.content.is_empty() { out.content = json_str_field(obj, "Content") }
+    if out.content.is_empty() { out.content = json_str_field(obj, "CodeContent") }
 }
 
 // Parse stdin JSON from Claude Code, Codex CLI, Cursor, or Antigravity hook payloads.
@@ -54,24 +66,16 @@ pub fn parse_hook_input(raw: str) -> HookInput {
         }
     }
 
-    // Extract target file path across Claude Code, Codex, Cursor, and Antigravity tool shapes
+    // Extract target file path & optional proposed content across Claude Code, Codex, Cursor, and Antigravity
     if doc.get_view("tool_input") is .Some(ti) {
-        out.file_path = json_str_field(ti, "file_path")
-        if out.file_path.is_empty() { out.file_path = json_str_field(ti, "path") }
-        if out.file_path.is_empty() { out.file_path = json_str_field(ti, "target_file") }
+        extract_file_and_content(ti, mut out)
     }
-    if out.file_path.is_empty() {
-        if doc.get_view("toolCall") is .Some(tc) {
-            if tc.get_view("args") is .Some(ta) {
-                out.file_path = json_str_field(ta, "Path")
-                if out.file_path.is_empty() { out.file_path = json_str_field(ta, "TargetFile") }
-                if out.file_path.is_empty() { out.file_path = json_str_field(ta, "path") }
-                if out.file_path.is_empty() { out.file_path = json_str_field(ta, "file_path") }
-            }
+    if doc.get_view("toolCall") is .Some(tc) {
+        if tc.get_view("args") is .Some(ta) {
+            extract_file_and_content(ta, mut out)
         }
     }
-    if out.file_path.is_empty() { out.file_path = json_str_field(doc, "file_path") }
-    if out.file_path.is_empty() { out.file_path = json_str_field(doc, "path") }
+    extract_file_and_content(doc, mut out)
     out
 }
 
@@ -335,22 +339,17 @@ pub fn run_hook_command(args: Vec<str>, hint: str) -> str
             }
         }
 
-        // 2. Canonical Ownership Guard (only when creating a brand-new file not yet in the index)
+        // 2. Canonical Ownership & Semantic Overlap Guard (only when creating a brand-new file)
         let obs_opt: Option<Observed> = try current_observation(scope)
         if obs_opt is .Some(obs) {
             if !tree_has_path(obs.index.tree, rel) {
                 let transient = CodeSession {}
                 let graph_opt: Option<CodeGraph> = try linked_code(scope.source, obs.index, mut transient)
                 if graph_opt is .Some(graph) {
-                    let chk_opt: Option<OwnerCheck> = try check_proposed_owner(scope.project, obs.index.tree, graph, rel)
+                    let chk_opt: Option<OwnerCheck> = try check_proposed_owner_with_content(scope.project, obs.index.tree, graph, rel, payload.content)
                     if chk_opt is .Some(chk) {
-                        if chk.verdict == "duplicate-warning" {
-                            let owners_str: Vec<str> = []
-                            for o in chk.matching_owners {
-                                if owners_str.len() < 3 { owners_str.push("${o.canonical_path} (${o.capability})") }
-                            }
-                            let list = std.text.join(owners_str, ", ")
-                            warnings.push("Marrow Canonical Ownership Guard: creating '$rel' duplicates existing canonical owner(s): $list. Extend the canonical owner instead or propose a replacement decision.")
+                        if chk.verdict == "duplicate-warning" || chk.verdict == "semantic-overlap" {
+                            warnings.push("Marrow Canonical Ownership Guard: ${chk.guidance}")
                         }
                     }
                 }
@@ -363,8 +362,12 @@ pub fn run_hook_command(args: Vec<str>, hint: str) -> str
         return format_pre_write_hook(client, strict, std.text.join(warnings, " "))
     }
 
-    // event == "post-edit"
-    let obs_opt: Option<Observed> = try sync_index(scope, false)
+    // event == "post-edit": O(1) single-file refresh when file_path is inside repo!
+    let obs_opt: Option<Observed> = if rel_path_under_root(proj.source, payload.file_path) is .Some(rel) {
+        try refresh_single_file(scope, rel)
+    } else {
+        try sync_index(scope, false)
+    }
     let .Some(obs) = obs_opt else { return "{}" }
     let _ = auto_capture_refresh(lp, scope, obs)
 

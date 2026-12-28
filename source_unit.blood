@@ -162,14 +162,16 @@ pub fn parse_unit(path: str, digest: str, source: str) -> ParsedUnit fails { Pro
     if !discoverable(path) || !identifier(digest,64) { fail Problem.InvalidLink }
     let low = std.text.ascii_lower_str(path)
     let blood = low.ends_with(".blood")
-    let c = low.ends_with(".c")
+    let c_cpp = is_c_cpp(low)
     let rust = low.ends_with(".rs")
     let py = low.ends_with(".py")
+    let go = low.ends_with(".go")
+    let oop = is_brace_oop(low)
     let sql = low.ends_with(".sql")
     let md = is_markdown(path)
     let cfg = is_config_file(path)
     let tsjs = is_ts_js(path)
-    if !blood && !c && !tsjs && !rust && !py && !sql && !md && !cfg { fail Problem.UnknownCommand }
+    if !blood && !c_cpp && !tsjs && !rust && !py && !go && !oop && !sql && !md && !cfg { fail Problem.UnknownCommand }
     let unit = ParsedUnit { path:path.clone(),digest:digest.clone(),blood:blood }
     let text = if source.starts_with("﻿") { "${source[3..source.len()]}" } else { source.clone() }
     if py { parse_python_unit(text,mut unit); return unit }
@@ -177,8 +179,14 @@ pub fn parse_unit(path: str, digest: str, source: str) -> ParsedUnit fails { Pro
     if md { parse_markdown_unit(text,mut unit); return unit }
     if cfg { parse_config_unit(path,text,mut unit); return unit }
     let words = scan_words(text,blood || rust)?
-    if c { native_candidates(words,mut unit)?; return unit }
+    if c_cpp {
+        if low.ends_with(".c") { native_candidates(words,mut unit)? }
+        else { parse_cpp_unit(words,mut unit) }
+        return unit
+    }
     if rust { parse_rust_unit(words,mut unit)?; return unit }
+    if go { parse_go_unit(words,mut unit)?; return unit }
+    if oop { parse_brace_oop_unit(words,mut unit)?; return unit }
     let i = 0u64
     while i < words.len() {
         if blood && is_word(words,i,"namespace") && i+1 < words.len() {
@@ -207,10 +215,10 @@ pub fn parse_unit(path: str, digest: str, source: str) -> ParsedUnit fails { Pro
                 i += 4
                 continue
             }
-            // Namespace import: import * as ns from "./foo"
+            // Namespace import: import * as ns from "./foo" — resolved in links.blood for ns.fn()!
             if i+5 < words.len() && is_word(words,i+1,"*") && is_word(words,i+2,"as") &&
                 words[i+3].name && is_word(words,i+4,"from") && words[i+5].quoted {
-                unit.incomplete = true
+                unit.imports.push(ImportedName { name:"*",alias:words[i+3].text.clone(),source:words[i+5].text.clone() })
                 i += 6
                 continue
             }

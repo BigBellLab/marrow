@@ -12,8 +12,9 @@ pub struct CodeSession {
 
 priv fn can_read_code(path: str) -> bool {
     let low = std.text.ascii_lower_str(path)
-    low.ends_with(".blood") || is_ts_js(low) || low.ends_with(".c") || low.ends_with(".rs") ||
-        low.ends_with(".py") || low.ends_with(".sql") || is_markdown(low) || is_config_file(low)
+    low.ends_with(".blood") || is_ts_js(low) || is_c_cpp(low) || low.ends_with(".rs") ||
+        low.ends_with(".py") || low.ends_with(".go") || is_brace_oop(low) ||
+        low.ends_with(".sql") || is_markdown(low) || is_config_file(low)
 }
 
 priv fn read_unit(root: str, item: Node) -> ParsedUnit needs { FileReader } fails { Problem } {
