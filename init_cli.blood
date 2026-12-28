@@ -276,8 +276,8 @@ priv fn help_text() -> str {
 Quickstart:
   marrow init [path] [--name <id>]    Initialize & index a repository in place
   marrow brief                        Where we left off, live Git, sessions & reviews
-  marrow view [map|notes|inbox|dashboard|timeline|code|files]
-                                      Open the native desktop UI (Windows)
+  marrow view [map|topology|notes|inbox|dashboard|timeline|code|files]
+                                      Open the native BLOOD GPU desktop UI
   marrow list                         List initialized repositories
 
 Context & Architecture Intelligence:
@@ -338,7 +338,7 @@ priv fn strip_project_flag(args: Vec<str>, mut hint: str) -> Vec<str> fails { Pr
 }
 
 pub fn marrow_cli() -> u8
-    needs { FileReader, Folder, IndexDisk, Window, std.sys.Stdio, std.sys.Env, std.sys.Fs }
+    needs { FileReader, Folder, IndexDisk, Watcher, ui.WindowHost, std.sys.Stdio, std.sys.Env, std.sys.Fs }
     fails { std.sys.IoError } {
     let raw_args = std.os.args()
     if raw_args.is_empty() || raw_args[0] == "-h" || raw_args[0] == "--help" || raw_args[0] == "help" {

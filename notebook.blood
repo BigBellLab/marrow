@@ -1,5 +1,10 @@
 namespace marrow
 
+// Native GPU Desktop UI for Marrow, built directly on BLOOD's official `pkg/ui` + `ui.app`.
+// Visual identity: Bone & Crimson — Marrow (the living core inside the bone) harmonized with
+// blood-lang.org's stark #0A0A0A obsidian ink sheet, sharp editorial geometry, monospace precision,
+// diagonal hatched metric bars, and live GPU-animated crimson Bezier pulses.
+
 priv struct Notebook {
     mode: u64 = 0
     filter: str = ""
@@ -18,6 +23,7 @@ priv struct Notebook {
     can_review: bool = false
     inbox_view: bool = false
     map_view: bool = false
+    focus_mode: bool = true
     pan_x: i64 = 0
     pan_y: i64 = 0
     zoom: i64 = 100
@@ -69,47 +75,57 @@ priv fn find_notes(mut v: Notebook, book: Answer) {
     }
 }
 
-priv fn ink(f: Finding) -> u64 {
-    if one_of(f.kind,["function","native","test","value","type","candidate"]) {
-        if f.kind == "native" { return 0xF6C58D }
-        if f.kind == "test" { return 0x84D7B7 }
-        return 0xB9C8FD
-    }
-    if f.kind == "file" {
-        if one_of(f.status,["source","added","indexed","available"]) { return 0x84D7B7 }
-        if one_of(f.status,["edited","moved","replaced"]) { return 0xBDA4FF }
-        if one_of(f.status,["unavailable","left-scope","partial","interrupted"]) { return 0xFF9888 }
-        return 0xF8CA89
-    }
-    if f.status == "superseded" { return 0xC2BDCB }
-    if f.kind == "failure" || f.status == "review" { return 0xFF9888 }
-    if f.kind == "result" { return 0x84D7B7 }
-    if f.kind == "next" || f.kind == "plan" { return 0xC4B0FF }
-    0xF8CA89
+// --- Bone & Crimson Palette (harmonized with blood-lang.org) ---
+priv fn col_rgb(hex: u32, a: f32) -> ui.Color { ui.Color.from_rgb(hex, a) }
+
+priv fn c_void() -> ui.Color { col_rgb(0x0A0A0Au32, 1.0) }
+priv fn c_panel() -> ui.Color { col_rgb(0x0F0F0Eu32, 1.0) }
+priv fn c_card() -> ui.Color { col_rgb(0x151413u32, 1.0) }
+priv fn c_hover() -> ui.Color { col_rgb(0x1E1C1Au32, 1.0) }
+priv fn c_sel_bg() -> ui.Color { col_rgb(0x1D1114u32, 1.0) }
+priv fn c_rule() -> ui.Color { col_rgb(0x262523u32, 1.0) }
+priv fn c_border() -> ui.Color { col_rgb(0x3A3733u32, 1.0) }
+priv fn c_bone() -> ui.Color { col_rgb(0xEFECE4u32, 1.0) }
+priv fn c_bone_mid() -> ui.Color { col_rgb(0xC9C3B8u32, 1.0) }
+priv fn c_amber() -> ui.Color { col_rgb(0xD6B272u32, 1.0) }
+priv fn c_stone() -> ui.Color { col_rgb(0x8A8680u32, 1.0) }
+priv fn c_dim() -> ui.Color { col_rgb(0x55524Du32, 1.0) }
+priv fn c_crimson() -> ui.Color { col_rgb(0xDC1F3Au32, 1.0) }
+priv fn c_crimson_hot() -> ui.Color { col_rgb(0xFF3B56u32, 1.0) }
+priv fn c_crimson_bg() -> ui.Color { col_rgb(0x2B1016u32, 1.0) }
+
+priv fn mono_font(pt: f32, bold: bool) -> ui.Font {
+    ui.Font { size_pt: pt, face: if bold { ui.FACE_BOLD } else { ui.FACE_MONO }, explicit_face: true }
 }
 
-priv fn note_label(f: Finding) -> str {
-    if one_of(f.kind,["function","native","test","value","type","candidate"]) { return std.text.upper(f.kind) }
-    if f.status == "baseline" { return std.text.upper(f.kind) }
-    if f.status != "recorded" { return std.text.upper(f.status) }
-    if f.kind == "next" { return "NEXT STEP" }
-    if f.kind == "failure" { return "FAILED CHECK" }
-    std.text.upper(f.kind)
+priv fn tab_font(pt: f32) -> ui.Font {
+    ui.Font { size_pt: pt, face: ui.FACE_TABULAR_MONO, explicit_face: true }
 }
 
-priv fn note_edge(f: Finding) -> u64 {
-    if !f.issues.is_empty() || f.replaces != "" || !f.depends.is_empty() { return 424 }
-    388
+priv fn display_font(pt: f32) -> ui.Font {
+    ui.Font { size_pt: pt, face: ui.FACE_BOLD, explicit_face: true }
 }
 
-priv fn ref_count(f: Finding, h: u64) -> u64 {
-    std.num.max(1u64,(h-note_edge(f)-144)/29)
+priv fn accent_for_finding(f: Finding) -> ui.Color {
+    if f.kind == "failure" || f.status == "review" || f.status == "interrupted" || f.status == "unavailable" { return c_crimson_hot() }
+    if f.status == "pending" || f.kind == "conflict" { return c_crimson() }
+    if f.status == "recorded" || f.kind == "decision" || f.kind == "test" { return c_amber() }
+    if f.status == "superseded" { return c_stone() }
+    c_bone()
+}
+
+priv fn status_stamp_label(f: Finding) -> str {
+    if f.status == "review" { return "REVIEW" }
+    if f.status == "pending" { return "PENDING" }
+    if f.status == "recorded" { return std.text.upper(f.kind) }
+    if f.status == "superseded" { return "SUPERSEDED" }
+    std.text.upper(f.status)
 }
 
 priv fn short_link(loc: str) -> str {
     let parts = loc.split("   ")
     if parts.len() == 2 && identifier(parts[1],64) { return "${parts[0]}   ${parts[1][0..12]}…" }
-    if loc.len() <= 51 { return loc.clone() }
+    if loc.len() <= 66 { return loc.clone() }
     let pieces = loc.split("/")
     let n = pieces.len()
     if n < 3 { return loc.clone() }
@@ -118,183 +134,1282 @@ priv fn short_link(loc: str) -> str {
     "${lead}…/${pieces[n-2]}/${pieces[n-1]}"
 }
 
-priv fn note_detail(f: Finding, x: u64, width: u64, h: u64, first: u64, v: Notebook) needs { Window } {
-    let a = x+30
-    let span = width-60
-    let color = ink(f)
-    let kind = if f.status == "review" { "REVIEW    /    ${std.text.upper(f.kind)}" } else { note_label(f) }
-    Window.text(a,145,span,24,color,13,1,"$kind    /    ${f.topic}")
-    Window.text(a,174,span,64,0xFFF0D8,25,3,f.title)
-    let bits = f.byline.split("   /   ")
-    let by = if bits.len() == 3 && identifier(bits[2],40) { "${bits[0]}   /   ${bits[1]}   /   ${bits[2][0..10]}" } else { f.byline.clone() }
-    Window.text(a,235,span,23,0xBBB8C5,13,0,by)
-    Window.text(a,266,span,118,0xE8E5E2,16,2,f.summary)
-    let y = 388u64
-    if !f.issues.is_empty() || f.replaces != "" || !f.depends.is_empty() {
-        let chain = std.text.join(f.depends,", ")
-        let extra = if !f.issues.is_empty() { f.issues[0].clone() }
-            else if f.replaces != "" { "Replaces   ${f.replaces}" }
-            else { "Based on   $chain" }
-        if f.kind == "file" && !f.issues.is_empty() {
-            let n = f.issues.len()
-            let direct = if n == 1 { "Review 1 note" } else { "Review $n notes" }
-            Window.rect(a,y-4,span,32,0x423037,10)
-            Window.text(a+10,y-4,span-20,32,0xFFBEA7,14,1,"$direct     →")
-            Window.text(a+10,y-4,span-20,32,0xFFD6C4,13,4,"Ctrl 6")
-        } else if f.status == "review" && !f.changes.is_empty() {
-            let d = f.changes[0]
-            let more = if f.changes.len() > 1 { "    +${f.changes.len()-1} more" } else { "" }
-            Window.rect(a,y-4,span,32,0x3C2B31,10)
-            Window.text(a+10,y-4,span-20,32,0xFFBEA7,14,1,"${std.text.upper(d.reason)}    ${version_pair(d)}$more")
-        } else { Window.text(a,y,span,24,color,14,1,extra) }
-        y += 36
-    }
-    Window.rect(a,y,span,1,0x42404B,0)
-    let count = f.locators.len()
-    let fit = ref_count(f,h)
-    let last = std.num.min(first+fit,count)
-    let code = one_of(f.kind,["function","native","test","value","type","candidate"])
-    let label = if code { "Connections" } else if f.kind == "file" { "Details" } else if f.status == "baseline" { "References" } else { "Sources" }
-    if count > fit {
-        Window.text(a,y+14,span-162,25,0xF7EAD7,15,1,"$label   ${first+1}–$last of $count")
-        Window.text(a+span-160,y+14,72,25,if first == 0 { 0x94909D } else { 0xFFE4BE },14,1,"‹   PgUp")
-        Window.text(a+span-80,y+14,80,25,if last == count { 0x94909D } else { 0xFFE4BE },14,1,"PgDn   ›")
-    } else {
-        Window.text(a,y+14,span,25,0xF7EAD7,16,1,"$label   $count")
-        if f.kind != "file" && !code { Window.text(a+116,y+14,span-116,25,0xB5B1C0,13,4,"Evidence   /   ${f.id}") }
-    }
-    y += 50
-    for i in first..last {
-        let loc = f.locators[i]
-        Window.text(a,y,20,26,0xBCB5C6,12,1,"↳")
-        let text = if span < 595 || f.kind == "file" || code { short_link(loc) } else { loc.clone() }
-        Window.text(a+24,y,span-24,26,0xD7D5DD,14,0,text)
-        y += 29
-    }
-    if v.can_review && v.inbox_view && v.mode == 0 && f.status == "pending" {
-        Window.rect(a,h-132,158,32,0x274238,10)
-        Window.text(a+12,h-132,134,32,0x9CE8C8,14,1,"Accept    Ctrl A")
-        Window.rect(a+170,h-132,158,32,0x4A2B31,10)
-        Window.text(a+182,h-132,134,32,0xFFBEA7,14,1,"Reject    Ctrl X")
-    } else if v.can_review && !v.inventory && !v.inbox_view && v.mode == 0 && f.status == "recorded" {
-        Window.rect(a,h-132,196,32,0x3D3129,10)
-        Window.text(a+12,h-132,172,32,0xFFD79F,14,1,"Undo / Reverse   Ctrl Z")
-    }
-    let help = if code { "Static matches only. Check behavior separately." }
-        else if f.status == "pending" { "Drafts are untrusted until reviewed against live citations." }
-        else if f.kind == "file" { "Enter copies the evidence and full revision IDs." }
-        else if f.status == "recorded" { "Source files match. Behavior needs a separate check." }
-        else if f.status == "baseline" { "Dated references only. Check behavior in the current build." }
-        else if f.status == "superseded" { "Historical only. Do not act on this entry." }
-        else { "Copy evidence for the full revision IDs and all affected sources." }
-    Window.text(a,h-94,span,24,0xBEB9CB,13,0,help)
+priv enum UiMsg {
+    Nav(u64)             // 0=Map, 1=Dash, 2=Timeline, 3=Inbox, 4=Notes, 5=Code, 6=Files
+    SubTab(u64)          // 0..3
+    SelectRow(u64)       // index in v.rows
+    SelectCapNode(u64)   // index in arch_map.nodes
+    MoveDelta(i64)       // -1 / +1
+    Search(str)
+    ClearSearch
+    ToggleFocusMode
+    SetFocusMode(bool)
+    ZoomDelta(i64)
+    ResetView
+    Pan(i64, i64)
+    Recheck
+    ToggleWatch
+    AcceptSelected
+    RejectSelected
+    ReverseSelected
+    CopyEvidence
+    Tick
 }
 
-priv fn paint_notes(book: Answer, v: Notebook, arch: ArchMap, dash: DashboardStats, w: u64, h: u64, left: u64, page: u64) needs { Window } {
-    Window.rect(0,0,w,h,0x17181E,0)
-    Window.text(30,15,198,28,0xFFAB8E,14,1,"◆   MARROW")
-    let heading = if v.map_view {
-        if v.mode == 1 { "Private dashboard" } else if v.mode == 2 { "Timeline & compare" } else { "Architecture map" }
-    } else if v.inbox_view { "Review & live ops" } else if v.exploring { "Source explorer" } else if v.inventory { "Project files" } else { "Where we left off" }
-    Window.text(30,44,left-10,42,0xFFF0D8,30,1,heading)
-    let reserve = 0u64
-    if v.can_switch {
-        Window.rect(left+4,25,88,38,if !v.inbox_view && !v.exploring && !v.map_view { 0x3A3844 } else { 0x30313B },14)
-        Window.text(left+10,25,76,38,0xFFD79F,12,1,if v.inventory && !v.inbox_view && !v.map_view { "Notes ^5" } else { "Files ^5" })
-        reserve += 94
+priv struct AppState {
+    project: LocalProject
+    workspace: WorkspaceView
+    monitor: Monitor
+    v: Notebook
+    book: Answer
+    last_copied: str = ""
+}
+
+priv fn active_nav(v: Notebook) -> u64 {
+    if v.map_view {
+        if v.mode == 1 { return 1 }
+        if v.mode == 2 { return 2 }
+        return 0
     }
-    if v.inventory || v.can_switch {
-        Window.rect(left+reserve+4,25,78,38,if v.exploring && !v.inbox_view && !v.map_view { 0x383D4F } else { 0x30313B },14)
-        Window.text(left+reserve+10,25,66,38,0xC5D5FF,12,1,if v.exploring { "Files ^7" } else { "Code ^7" })
-        reserve += 84
+    if v.inbox_view { return 3 }
+    if v.exploring { return 5 }
+    if v.inventory { return 6 }
+    4
+}
+
+priv fn select_best_hub(mut s: AppState) {
+    if !s.v.map_view || s.v.mode != 0 || s.workspace.arch_map.nodes.is_empty() || s.v.rows.is_empty() { return }
+    let m = s.workspace.arch_map
+    let best_node = 0u64
+    let best_score = 0u64
+    for i in 0..m.nodes.len() {
+        let n = m.nodes[i]
+        // Prefer a central hub that has BOTH callers and callees for an immediate vivid flow!
+        let both_bonus = if n.incoming > 0 && n.outgoing > 0 { 100u64 } else { 0u64 }
+        let sc = both_bonus + n.incoming * 3 + n.outgoing * 3 + n.tests * 2
+        if sc > best_score { best_score = sc; best_node = i }
     }
-    if v.can_inbox {
-        let ib_bg = if v.inbox_view { 0x453238 } else if v.inbox_count > 0 { 0x3E2C30 } else { 0x30313B }
-        let ib_label = if v.inbox_count > 0 { "Inbox ${v.inbox_count} ^8" } else { "Inbox ^8" }
-        Window.rect(left+reserve+4,25,96,38,ib_bg,14)
-        Window.text(left+reserve+10,25,84,38,if v.inbox_count > 0 { 0xFFBEA7 } else { 0xE2D5F7 },12,1,ib_label)
-        reserve += 102
-        Window.rect(left+reserve+4,25,78,38,if v.map_view { 0x29403A } else { 0x30313B },14)
-        Window.text(left+reserve+10,25,66,38,0x84D7B7,12,1,"Map ^9")
-        reserve += 84
+    let target_id = m.nodes[best_node].id
+    for ri in 0..s.v.rows.len() {
+        if s.book.results[s.v.rows[ri]].id == target_id {
+            s.v.selected = ri
+            break
+        }
     }
-    Window.text(left+reserve,18,w-left-32-reserve,25,0xFFF0D8,16,5,"${book.project}    /    Private")
-    let stamp = if v.exploring && v.mode != 0 { v.pivot.clone() }
-        else if v.focus_file == "" && book.revision.starts_with("Accepted record ") && book.revision.len() == 80 &&
-            identifier(book.revision[16..80],64) { "Reviewed   /   ${book.revision[16..26]}" }
-        else if v.focus_file == "" { book.revision.clone() } else { "Review   /   ${v.focus_file}" }
-    Window.text(left+reserve,46,w-left-32-reserve,23,0xC2BECA,14,4,stamp)
-    Window.rect(30,111,left-54,45,0x292A33,16)
-    Window.text(45,111,62,45,0xD7D4DD,14,1,"Search")
-    Window.field(103,122,left-231,23)
-    Window.text(left-94,111,54,45,0xB8B6C3,12,4,"Ctrl F")
-    let step = (left-54)/4
-    let review = if v.pending > 0 { "Review  ${v.pending}" } else { "Review" }
-    let pend = if v.inbox_count > 0 { "Inbox  ${v.inbox_count}" } else { "Inbox" }
-    let filters = if v.map_view { ["Map","Dash","Timeline","A11y"] }
-        else if v.inbox_view { [pend,"Audit","Facts","Sessions"] }
-        else if v.exploring { ["Symbols","Calls","Callers","Tests"] }
-        else if v.inventory { ["Overview","Changes","Files","Gaps"] } else { ["Current","History",review,"Rules"] }
-    for i in 0..4 {
-        let at = 30 + step*i
-        let active = i == v.mode
-        Window.text(at+6,164,step-8,38,if active { 0xFFE8C2 } else { 0xBAB5C4 },15,1,filters[i])
-        Window.rect(at,202,step,if active { 3 } else { 1 },if active { 0xFF9571 } else { 0x41404A },1)
-    }
-    let x = left+1
-    let width = w-left-31
-    Window.rect(x,111,width,h-160,0x22232C,26)
-    if v.unavailable {
-        Window.text(x+32,178,width-64,50,0xFFBEA7,22,3,"This view is unavailable")
-        Window.text(x+32,250,width-64,122,0xE8E5E2,16,2,"Check access to the approved project and its references. Marrow will only reopen the approved revision. Use Ctrl R to retry.")
-    } else if v.rows.is_empty() {
-        let empty = if v.focus_file != "" { "No open reviews for this file" }
-            else if v.filter != "" { "No results for this search" }
-            else if v.exploring { "No matching source links" }
-            else if v.inventory { if v.mode == 3 { "No file gaps in this scope" } else { "No matching files" } }
-            else if v.mode == 3 { "No auto-distilled rules yet" } else { "No citations need review" }
-        Window.text(x+32,180,width-64,45,0xFFF0D8,22,1,empty)
-        let help = if v.exploring { "Choose a definition in Symbols. Dynamic calls and unsupported syntax may be missing." }
-            else if v.inventory { "Choose Overview for scope and exclusions. Escape clears the search." }
-            else { "Choose Current for the active handoff or History for earlier decisions. Escape clears the search." }
-        Window.text(x+32,239,width-64,76,0xCECBD4,16,2,help)
+}
+
+priv fn reload_state(mut s: AppState, preserve_selection: bool)
+    needs { FileReader, Watcher, Folder, IndexDisk, std.sys.Fs } {
+    let prev_id = if preserve_selection && !s.v.unavailable && !s.v.rows.is_empty() {
+        s.book.results[s.v.rows[s.v.selected]].id.clone()
+    } else { "" }
+    let fresh: Option<Answer> = try live_answer(s.project,mut s.workspace,s.v.mode,mut s.monitor)
+    s.v.unavailable = fresh.is_none()
+    if fresh is .Some(data) {
+        s.book = data.clone()
     } else {
-        for i in 0..page {
-            let index = i+v.offset
-            if index >= v.rows.len() { break }
-            let row = book.results[v.rows[index]]
-            let y = 220+i*68
-            if index == v.selected {
-                Window.rect(30,y,left-54,64,0x34323C,14)
-                Window.rect(30,y+11,3,42,ink(row),3)
+        s.monitor.partial = true
+        s.monitor.dirty = Set.new()
+        s.monitor.sweep = false
+        s.workspace.current = .None
+        s.workspace.rendered = .None
+        s.workspace.cache = CodeSession {}
+        s.book = Answer { project:"Locked",revision:"Waiting for access",trust:"",results:[],omitted:[] }
+        s.v.pending = 0
+    }
+    s.v.watch = if s.monitor.paused { "WATCH PAUSED  ·  CTRL P" }
+        else if !s.monitor.active { "MANUAL CHECKS  ·  CTRL R" }
+        else if s.monitor.partial { "PARTIAL WATCH  ·  CTRL R" }
+        else { "LIVE WATCH  ·  100% LOCAL" }
+    if s.project.records != "" {
+        let box_check: Option<Inbox> = try inbox(s.project,false)
+        s.v.inbox_count = if box_check is .Some(b) { b.items.len() } else { 0 }
+    }
+    if !s.v.map_view && !s.v.inbox_view && !s.v.inventory && s.v.mode != 3 {
+        s.v.pending = 0
+        for row in s.book.results { if row.status == "review" { s.v.pending += 1 } }
+    } else if s.v.map_view {
+        s.v.pending = s.workspace.dash.notes_review
+    }
+    find_notes(mut s.v,s.book)
+    if prev_id != "" && !s.v.rows.is_empty() {
+        for i in 0..s.v.rows.len() {
+            if s.book.results[s.v.rows[i]].id == prev_id {
+                s.v.selected = i
+                break
             }
-            let tag = if row.kind == "file" && !row.issues.is_empty() { "${note_label(row)}    ·    REVIEW  ${row.issues.len()}" }
-                else if row.status == "review" { "${std.text.upper(row.kind)}    /    ${row.id}" } else { note_label(row) }
-            let subtitle = if v.exploring { "$tag   /   ${row.byline}" } else { "${row.topic}    /    $tag" }
-            Window.text(46,y+5,left-86,23,ink(row),12,1,subtitle)
-            Window.text(46,y+28,left-86,27,0xF3ECE2,16,1,row.title)
         }
-        let f = book.results[v.rows[v.selected]]
-        if v.map_view && v.mode == 0 {
-            paint_spatial_canvas(arch,f.id,x,111,width,h-160,v.pan_x,v.pan_y,v.zoom)
-        } else if v.map_view && v.mode == 1 {
-            paint_dashboard(dash,x,111,width,h-160)
-        } else {
-            note_detail(f,x,width,h,v.reference,v)
-        }
-        Window.text(33,h-81,left-66,28,0xC6C3D0,13,0,"${v.selected+1} of ${v.rows.len()}      ↑ ↓   Move      Ctrl 1–4   Filter")
-        Window.rect(w-224,h-39,194,30,0xF2D6AD,12)
-        Window.text(w-207,h-39,170,30,0x29232A,14,1,if v.notice == "" { "Copy evidence    Enter" } else { v.notice.clone() })
     }
-    Window.text(32,h-40,left-36,29,0xBBCECE,13,1,v.watch)
-    Window.text(x+6,h-39,width-230,30,0xFFE4BE,14,1,"Recheck files    Ctrl R")
-    Window.present()
 }
 
-pub fn notebook(project: LocalProject) -> bool needs { FileReader, Window, Folder, IndexDisk, std.sys.Fs } fails { Problem, std.Malformed, std.json.Bad } {
+priv fn apply_msg(mut s: AppState, move msg: UiMsg)
+    needs { FileReader, Watcher, Folder, IndexDisk, std.sys.Fs } {
+    s.v.notice = ""
+    match move msg {
+        .Nav(which) => {
+            s.v.focus_file = ""
+            s.v.filter = ""
+            s.v.map_view = which <= 2
+            s.workspace.map_view = s.v.map_view
+            s.v.inbox_view = which == 3
+            s.workspace.inbox_view = s.v.inbox_view
+            s.v.exploring = which == 5
+            s.workspace.exploring = s.v.exploring
+            if which == 4 { s.v.inventory = false; s.workspace.viewing = false }
+            else if which == 5 || which == 6 { s.v.inventory = true; s.workspace.viewing = true }
+            if which == 0 { s.v.mode = 0 }
+            else if which == 1 { s.v.mode = 1 }
+            else if which == 2 { s.v.mode = 2 }
+            else { s.v.mode = 0 }
+            s.monitor.sweep = true
+            reload_state(mut s,false)
+            if which == 0 { select_best_hub(mut s) }
+        }
+        .SubTab(tab) => {
+            s.v.focus_file = ""
+            if s.v.map_view {
+                if tab == 0 { s.v.mode = 0; s.v.focus_mode = true }
+                else if tab == 1 { s.v.mode = 0; s.v.focus_mode = false }
+                else if tab == 2 { s.v.mode = 1 }
+                else { s.v.mode = 2 }
+                reload_state(mut s,true)
+                return
+            }
+            if s.v.exploring && s.v.mode == 0 && !s.v.rows.is_empty() {
+                s.workspace.pivot = s.book.results[s.v.rows[s.v.selected]].id.clone()
+                s.v.pivot = s.workspace.pivot.clone()
+            }
+            s.v.mode = tab
+            reload_state(mut s,false)
+        }
+        .SelectRow(idx) => {
+            if idx < s.v.rows.len() { s.v.selected = idx }
+        }
+        .SelectCapNode(node_idx) => {
+            if node_idx < s.workspace.arch_map.nodes.len() {
+                let target_id = s.workspace.arch_map.nodes[node_idx].id
+                for ri in 0..s.v.rows.len() {
+                    if s.book.results[s.v.rows[ri]].id == target_id {
+                        s.v.selected = ri
+                        break
+                    }
+                }
+            }
+        }
+        .MoveDelta(delta) => {
+            if s.v.rows.is_empty() { return }
+            if delta < 0 {
+                let d = (-delta).to_u64()
+                s.v.selected -= std.num.min(s.v.selected,d)
+            } else {
+                let d = delta.to_u64()
+                s.v.selected = std.num.min(s.v.rows.len() - 1,s.v.selected + d)
+            }
+        }
+        .Search(q) => {
+            s.v.focus_file = ""
+            s.v.filter = std.text.lower(q.trim())
+            find_notes(mut s.v,s.book)
+        }
+        .ClearSearch => {
+            s.v.filter = ""
+            find_notes(mut s.v,s.book)
+        }
+        .ToggleFocusMode => {
+            s.v.focus_mode = !s.v.focus_mode
+        }
+        .SetFocusMode(on) => {
+            s.v.focus_mode = on
+            if !s.v.map_view || s.v.mode != 0 {
+                s.v.map_view = true
+                s.workspace.map_view = true
+                s.v.inbox_view = false
+                s.workspace.inbox_view = false
+                s.v.exploring = false
+                s.workspace.exploring = false
+                s.v.mode = 0
+                reload_state(mut s,true)
+            }
+        }
+        .ZoomDelta(dz) => {
+            s.v.zoom = std.num.clamp(s.v.zoom + dz,55i64,190i64)
+        }
+        .ResetView => {
+            s.v.zoom = 100
+            s.v.pan_x = 0
+            s.v.pan_y = 0
+        }
+        .Pan(dx, dy) => {
+            s.v.pan_x += (dx * 100) / std.num.max(50i64,s.v.zoom)
+            s.v.pan_y += (dy * 100) / std.num.max(50i64,s.v.zoom)
+        }
+        .Recheck => {
+            s.monitor.sweep = true
+            reload_state(mut s,true)
+            s.v.notice = "FILES RECHECKED"
+        }
+        .ToggleWatch => {
+            s.monitor.paused = !s.monitor.paused
+            s.monitor.sweep = true
+            reload_state(mut s,true)
+        }
+        .AcceptSelected => {
+            if s.v.can_review && !s.v.unavailable && !s.v.rows.is_empty() && s.v.inbox_view && s.v.mode == 0 {
+                let sel = s.book.results[s.v.rows[s.v.selected]]
+                if sel.status == "pending" {
+                    let res: Option<RecordReceipt> = try publish_record(s.project,RecordAction {
+                        action:"accept",actor:s.project.reviewer.clone(),target:sel.id.clone(),reason:"Approved in Marrow Desktop"
+                    })
+                    if res.is_some() {
+                        s.monitor.sweep = true
+                        reload_state(mut s,false)
+                        s.v.notice = "PROPOSAL ACCEPTED"
+                    } else { s.v.notice = "REVIEW REFUSED (CHECK CITATIONS)" }
+                }
+            }
+        }
+        .RejectSelected => {
+            if s.v.can_review && !s.v.unavailable && !s.v.rows.is_empty() && s.v.inbox_view && s.v.mode == 0 {
+                let sel = s.book.results[s.v.rows[s.v.selected]]
+                if sel.status == "pending" {
+                    let res: Option<RecordReceipt> = try publish_record(s.project,RecordAction {
+                        action:"reject",actor:s.project.reviewer.clone(),target:sel.id.clone(),reason:"Dismissed in Marrow Desktop"
+                    })
+                    if res.is_some() {
+                        s.monitor.sweep = true
+                        reload_state(mut s,false)
+                        s.v.notice = "PROPOSAL REJECTED"
+                    } else { s.v.notice = "REJECT REFUSED" }
+                }
+            }
+        }
+        .ReverseSelected => {
+            if s.v.can_review && !s.v.unavailable && !s.v.rows.is_empty() && !s.v.inventory && !s.v.inbox_view && s.v.mode == 0 {
+                let sel = s.book.results[s.v.rows[s.v.selected]]
+                if sel.status == "recorded" {
+                    let res: Option<RecordReceipt> = try publish_record(s.project,RecordAction {
+                        action:"reverse",actor:s.project.reviewer.clone(),target:sel.id.clone(),reason:"Reversed in Marrow Desktop"
+                    })
+                    if res.is_some() {
+                        s.monitor.sweep = true
+                        reload_state(mut s,false)
+                        s.v.notice = "REVERSED (PRIOR RESTORED)"
+                    } else { s.v.notice = "UNDO REFUSED" }
+                }
+            }
+        }
+        .CopyEvidence => {
+            if !s.v.rows.is_empty() {
+                let item = s.book.results[s.v.rows[s.v.selected]].clone()
+                s.last_copied = std.json.encode(item)
+                s.v.notice = "EVIDENCE READY (${s.last_copied.len()}B)"
+            }
+        }
+        .Tick => {
+            if has_updates(mut s.monitor) {
+                reload_state(mut s,true)
+            }
+        }
+    }
+}
+
+// --- Bone & Crimson GPU Components ---
+
+priv fn draw_marrow_emblem(mut v: ui.View<UiMsg>) {
+    v.canvas("marrow-emblem", ui.Size { w: 26.0, h: 26.0 }) { mut ctx, _t =>
+        let center = ui.canvas.Pt.new(13.0, 13.0)
+        // Outer structural bone cross-section ring
+        let bone_st = ui.canvas.StrokeStyle { width: 2.1, ink: c_bone() }
+        ctx.ring(center, 10.5, 0.0, 6.283185, 1.0, bone_st)
+        // Subtle mineral inner ring
+        let amb_st = ui.canvas.StrokeStyle { width: 1.0, ink: col_rgb(0xD6B272u32, 0.55) }
+        ctx.ring(center, 6.8, 0.0, 6.283185, 1.0, amb_st)
+        // Living arterial crimson Marrow core with gentle GPU breathing drift
+        let core_st = ui.canvas.StrokeStyle {
+            width: 4.2,
+            ink: c_crimson(),
+            drift: ui.canvas.Drift.Breathe { period_ns: 2600000000u64, low: 0.45 },
+        }
+        ctx.ring(center, 2.4, 0.0, 6.283185, 1.0, core_st)
+    }
+}
+
+priv fn draw_ink_stamp(mut v: ui.View<UiMsg>, key: str, text: str, bg_col: ui.Color, ink_col: ui.Color) {
+    let st = v.style(ui.Style {
+        bg: .Some(bg_col),
+        color: .Some(ink_col),
+        corners: ui.CornerShape.Rounded,
+        radius: 2.0,
+        pad: ui.Insets { left: 6.0, top: 2.0, right: 6.0, bottom: 2.0 },
+        font: mono_font(10.5, true),
+    })
+    v.col(key, ui.Box { w: .Hug, h: .Hug, style: st }) { mut v =>
+        v.text("lbl", text, st)
+    }
+}
+
+priv fn draw_nav_tab(mut v: ui.View<UiMsg>, key: str, label: str, active: bool, badge: u64, nav_id: u64) {
+    let txt_st = v.style(ui.Style {
+        color: .Some(if active { c_bone() } else { c_stone() }),
+        hover_color: .Some(c_bone()),
+        font: mono_font(11.5, active),
+    })
+    let wrap_st = v.style(ui.Style {
+        pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 0.0 },
+        hover_bg: .Some(col_rgb(0x161514u32, 1.0)),
+    })
+    let bar_st = v.style(ui.Style {
+        bg: .Some(if active { c_crimson() } else { ui.Color.clear() }),
+    })
+    v.col(key, ui.Box { w: .Hug, h: .Fill, gap: 6.0, align: .Center, justify: .SpaceBetween, style: wrap_st }) { mut v =>
+        v.on_click(UiMsg.Nav(nav_id))
+        v.row("inner", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+            v.text("t", label, txt_st)
+            if badge > 0 {
+                draw_ink_stamp(mut v, "bdg", "$badge", c_crimson(), c_void())
+            }
+        }
+        v.rect("ul", ui.Box { w: .Fill, h: .Fixed { pt: 2.0 }, style: bar_st })
+    }
+}
+
+priv fn draw_topbar(s: AppState, mut v: ui.View<UiMsg>) {
+    let nav = active_nav(s.v)
+    let bar_st = v.style(ui.Style {
+        bg: .Some(c_void()),
+        corners: ui.CornerShape.Sharp,
+    })
+    let rule_st = v.style(ui.Style { bg: .Some(c_rule()) })
+    let wm_st = v.style(ui.Style { color: .Some(c_bone()), font: display_font(17.5) })
+    let git_st = v.style(ui.Style { color: .Some(c_amber()), font: tab_font(11.5) })
+    let proj_st = v.style(ui.Style { color: .Some(c_stone()), font: mono_font(11.5, false) })
+    let act_btn = v.style(ui.Style {
+        bg: .Some(c_card()),
+        hover_bg: .Some(c_hover()),
+        border_w: 1.0,
+        border: .Some(c_border()),
+        hover_border: .Some(c_crimson()),
+        color: .Some(c_bone_mid()),
+        corners: ui.CornerShape.Sharp,
+        pad: ui.Insets { left: 10.0, top: 5.0, right: 10.0, bottom: 5.0 },
+        font: mono_font(10.5, true),
+    })
+
+    v.col("topbar-wrap", ui.Box { w: .Fill, h: .Hug, style: bar_st }) { mut v =>
+        v.row("topbar", ui.Box {
+            w: .Fill, h: .Fixed { pt: 50.0 }, align: .Center, justify: .SpaceBetween,
+            pad: ui.Insets { left: 18.0, top: 0.0, right: 18.0, bottom: 0.0 },
+        }) { mut v =>
+            // Brand lockup
+            v.row("brand", ui.Box { w: .Hug, h: .Fill, gap: 10.0, align: .Center }) { mut v =>
+                draw_marrow_emblem(mut v)
+                v.text("wm", "MARROW", wm_st)
+                draw_ink_stamp(mut v, "ver", "0.1.0", c_crimson(), c_void())
+            }
+            // Primary BLOOD-editorial nav tabs
+            v.row("nav", ui.Box { w: .Hug, h: .Fill, gap: 2.0, align: .Center }) { mut v =>
+                if s.v.can_inbox {
+                    draw_nav_tab(mut v, "n-map", "MAP", nav == 0, 0, 0)
+                    draw_nav_tab(mut v, "n-dash", "DASH", nav == 1, 0, 1)
+                    draw_nav_tab(mut v, "n-tl", "TIMELINE", nav == 2, 0, 2)
+                    draw_nav_tab(mut v, "n-inbox", "INBOX", nav == 3, s.v.inbox_count, 3)
+                }
+                if s.v.can_switch || !s.v.inventory {
+                    draw_nav_tab(mut v, "n-notes", "NOTES", nav == 4, s.v.pending, 4)
+                }
+                if s.v.inventory || s.v.can_switch {
+                    draw_nav_tab(mut v, "n-code", "CODE", nav == 5, 0, 5)
+                    draw_nav_tab(mut v, "n-files", "FILES", nav == 6, 0, 6)
+                }
+            }
+            // Right telemetry + recheck
+            v.row("meta", ui.Box { w: .Hug, h: .Fill, gap: 12.0, align: .Center }) { mut v =>
+                v.text("proj", "${s.book.project}", proj_st)
+                v.text("git", "${s.workspace.dash.git_label}", git_st)
+                v.button_styled("recheck", "RECHECK", act_btn, UiMsg.Recheck)
+            }
+        }
+        v.rect("top-rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
+    }
+}
+
+priv fn draw_rail(s: AppState, mut v: ui.View<UiMsg>) {
+    let rail_st = v.style(ui.Style { bg: .Some(c_panel()), corners: ui.CornerShape.Sharp })
+    let rule_st = v.style(ui.Style { bg: .Some(c_rule()) })
+    let search_st = v.style(ui.Style {
+        bg: .Some(c_void()),
+        border_w: 1.0,
+        border: .Some(c_border()),
+        hover_border: .Some(c_stone()),
+        color: .Some(c_bone()),
+        corners: ui.CornerShape.Sharp,
+        pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0 },
+        font: mono_font(12.0, false),
+    })
+    let row_idle = v.style(ui.Style {
+        bg: .Some(c_panel()),
+        hover_bg: .Some(c_hover()),
+        corners: ui.CornerShape.Sharp,
+        pad: ui.Insets { left: 12.0, top: 8.0, right: 10.0, bottom: 8.0 },
+    })
+    let row_sel = v.style(ui.Style {
+        bg: .Some(c_sel_bg()),
+        hover_bg: .Some(c_sel_bg()),
+        corners: ui.CornerShape.Sharp,
+        pad: ui.Insets { left: 12.0, top: 8.0, right: 10.0, bottom: 8.0 },
+    })
+    let title_st = v.style(ui.Style { color: .Some(c_bone()), font: mono_font(12.0, true) })
+    let title_dim = v.style(ui.Style { color: .Some(c_bone_mid()), font: mono_font(12.0, false) })
+    let foot_st = v.style(ui.Style { color: .Some(c_stone()), font: tab_font(10.5) })
+    let notice_st = v.style(ui.Style { color: .Some(c_crimson_hot()), font: mono_font(10.5, true) })
+
+    let sub_labels = if s.v.map_view { ["FOCUS", "TOPOLOGY", "DASH", "TIMELINE"] }
+        else if s.v.inbox_view { ["PENDING", "AUDIT", "FACTS", "SESSIONS"] }
+        else if s.v.exploring { ["SYMBOLS", "CALLS", "CALLERS", "TESTS"] }
+        else if s.v.inventory { ["OVERVIEW", "CHANGES", "FILES", "GAPS"] }
+        else { ["CURRENT", "HISTORY", "REVIEW", "RULES"] }
+    let active_sub = if s.v.map_view {
+        if s.v.mode == 0 { if s.v.focus_mode { 0u64 } else { 1u64 } }
+        else if s.v.mode == 1 { 2u64 } else { 3u64 }
+    } else { s.v.mode }
+
+    v.col("rail", ui.Box { w: .Fixed { pt: 304.0 }, h: .Fill, style: rail_st }) { mut v =>
+        // Search box
+        v.col("search-pad", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 12.0, top: 12.0, right: 12.0, bottom: 8.0 } }) { mut v =>
+            v.field("search", "filter capability, symbol, path...", s.v.filter, ui.FieldSpec {
+                w: .Fill, h: .Fixed { pt: 32.0 }, style: search_st,
+            }, |move text| -> UiMsg { UiMsg.Search(move text) })
+        }
+        // Sub-tabs with 2px crimson active rule
+        v.row("subtabs", ui.Box {
+            w: .Fill, h: .Fixed { pt: 32.0 },
+            pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0 },
+        }) { mut v =>
+            for ti in 0u64..4u64 {
+                let is_on = ti == active_sub
+                let t_st = v.style(ui.Style {
+                    color: .Some(if is_on { c_bone() } else { c_stone() }),
+                    hover_color: .Some(c_bone()),
+                    font: mono_font(10.0, is_on),
+                })
+                let b_st = v.style(ui.Style { bg: .Some(if is_on { c_crimson() } else { c_rule() }) })
+                v.col_at("st", ti, ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.on_click(UiMsg.SubTab(ti))
+                    v.text("l", sub_labels[ti], t_st)
+                    v.rect("u", ui.Box { w: .Fill, h: .Fixed { pt: if is_on { 2.0 } else { 1.0 } }, style: b_st })
+                }
+            }
+        }
+        // Scrollable 1:1 accessible index list
+        v.scroll("list", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.col("items", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+                if s.v.rows.is_empty() {
+                    let empty_st = v.style(ui.Style { color: .Some(c_stone()), font: mono_font(11.5, false) })
+                    v.col("empty", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(16.0) }) { mut v =>
+                        v.text("em", "no matching entries.", empty_st)
+                    }
+                } else {
+                    for ri in 0..s.v.rows.len() {
+                        let f = s.book.results[s.v.rows[ri]]
+                        let is_sel = ri == s.v.selected
+                        let acc = accent_for_finding(f)
+                        let tag_st = v.style(ui.Style { color: .Some(if is_sel { c_crimson_hot() } else { acc }), font: mono_font(10.0, true) })
+                        let bar_st = v.style(ui.Style { bg: .Some(if is_sel { c_crimson() } else { ui.Color.clear() }) })
+                        let sub_st = v.style(ui.Style { color: .Some(c_stone()), font: mono_font(10.5, false) })
+                        v.col_at("rowwrap", ri, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                            v.row("row", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                                v.on_click(UiMsg.SelectRow(ri))
+                                v.rect("accent", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 52.0 }, style: bar_st })
+                                v.col("body", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: if is_sel { row_sel } else { row_idle } }) { mut v =>
+                                    v.text("meta", "${f.topic} / ${status_stamp_label(f)}", tag_st)
+                                    v.text("title", f.title, if is_sel { title_st } else { title_dim })
+                                    v.text("by", f.byline, sub_st)
+                                }
+                            }
+                            v.rect("div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
+                        }
+                    }
+                }
+            }
+        }
+        // Bottom watch status strip
+        v.rect("f-rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
+        v.row("rail-foot", ui.Box {
+            w: .Fill, h: .Fixed { pt: 34.0 }, align: .Center, justify: .SpaceBetween,
+            pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 0.0 },
+        }) { mut v =>
+            let cnt = if s.v.rows.is_empty() { "0 items" } else { "${s.v.selected+1}/${s.v.rows.len()}" }
+            v.text("cnt", cnt, foot_st)
+            if s.v.notice != "" {
+                v.text("not", s.v.notice, notice_st)
+            } else {
+                v.text("w", s.v.watch, foot_st)
+                v.on_click(UiMsg.ToggleWatch)
+            }
+        }
+    }
+}
+
+// --- FOCUS MODE GPU MAP (Center Capability + Left Incoming Bone Arcs + Right Outgoing Crimson Tendrils) ---
+priv fn draw_focus_map(s: AppState, mut v: ui.View<UiMsg>) {
+    let m = s.workspace.arch_map
+    if m.nodes.is_empty() {
+        let st = v.style(ui.Style { color: .Some(c_stone()), font: mono_font(13.0, false) })
+        v.col("no-map", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.text("t", "No indexed capability graph yet. Run marrow refresh.", st)
+        }
+        return
+    }
+    let sel_idx = 0u64
+    if !s.v.rows.is_empty() {
+        let want = s.book.results[s.v.rows[s.v.selected]].id
+        for i in 0..m.nodes.len() {
+            if m.nodes[i].id == want { sel_idx = i; break }
+        }
+    }
+    let center_node = m.nodes[sel_idx]
+    let fg = focus_neighbors(m,sel_idx)
+    let in_count = std.num.min(7u64,fg.callers.len())
+    let out_count = std.num.min(7u64,fg.callees.len())
+
+    let hud_st = v.style(ui.Style { bg: .Some(c_void()), pad: ui.Insets { left: 18.0, top: 0.0, right: 18.0, bottom: 0.0 } })
+    let rule_st = v.style(ui.Style { bg: .Some(c_rule()) })
+    let lbl_bone = v.style(ui.Style { color: .Some(c_bone()), font: mono_font(12.0, true) })
+    let lbl_stone = v.style(ui.Style { color: .Some(c_stone()), font: mono_font(11.0, false) })
+    let lbl_amber = v.style(ui.Style { color: .Some(c_amber()), font: mono_font(11.0, true) })
+    let lbl_crim = v.style(ui.Style { color: .Some(c_crimson_hot()), font: mono_font(11.0, true) })
+
+    let mode_on = v.style(ui.Style {
+        bg: .Some(c_crimson()), color: .Some(c_void()), corners: ui.CornerShape.Rounded, radius: 2.0,
+        pad: ui.Insets { left: 10.0, top: 4.0, right: 10.0, bottom: 4.0 }, font: mono_font(10.5, true),
+    })
+    let mode_off = v.style(ui.Style {
+        bg: .Some(c_card()), hover_bg: .Some(c_hover()), border_w: 1.0, border: .Some(c_border()),
+        color: .Some(c_stone()), hover_color: .Some(c_bone()), corners: ui.CornerShape.Sharp,
+        pad: ui.Insets { left: 10.0, top: 4.0, right: 10.0, bottom: 4.0 }, font: mono_font(10.5, true),
+    })
+
+    // Stage geometry constants (clean 880 x 560 logical canvas)
+    let cw = 880.0f32
+    let ch = 540.0f32
+    let cx = 440.0f32
+    let cy = 262.0f32
+    let card_w = 236.0f32
+    let card_h = 112.0f32
+    let side_w = 196.0f32
+    let side_h = 48.0f32
+    let left_x = 24.0f32
+    let right_x = cw - side_w - 24.0f32
+    let center_x = cx - card_w * 0.5
+    let center_y = cy - card_h * 0.5
+
+    v.col("focus-stage", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        // Top stage HUD
+        v.row("hud", ui.Box { w: .Fill, h: .Fixed { pt: 42.0 }, align: .Center, justify: .SpaceBetween, style: hud_st }) { mut v =>
+            v.row("hleft", ui.Box { w: .Hug, h: .Fill, gap: 10.0, align: .Center }) { mut v =>
+                v.text("h1", "FOCUS GRAPH", lbl_bone)
+                v.text("sep", "//", lbl_stone)
+                v.text("cap", "${center_node.capability}", lbl_amber)
+                let st_bg = if center_node.status == "canonical" { c_bone() } else { c_crimson() }
+                draw_ink_stamp(mut v, "ost", std.text.upper(center_node.status), st_bg, c_void())
+                v.text("tier", tier_label(center_node.tier), lbl_stone)
+            }
+            v.row("hright", ui.Box { w: .Hug, h: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                v.button_styled("m-foc", "FOCUS [F]", mode_on, UiMsg.SetFocusMode(true))
+                v.button_styled("m-top", "TOPOLOGY", mode_off, UiMsg.SetFocusMode(false))
+            }
+        }
+        v.rect("hud-r", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
+
+        // Center interactive GPU Canvas + Floating Cards Stack
+        let stage_bg = v.style(ui.Style { bg: .Some(c_void()), clip_children: true })
+        v.stack("focus-stack", ui.Box { w: .Fill, h: .Fill, style: stage_bg }) { mut v =>
+            // Layer 0: GPU Canvas (cosmic specks, rotating crimson reticle, breathing marrow core, live Bezier pulses)
+            v.canvas("focus-canvas", ui.Size { w: cw, h: ch }) { mut ctx, _time =>
+                let c_pt = ui.canvas.Pt.new(cx, cy)
+                // Delicate architectural orbital radar rings around focused capability
+                ctx.ring(c_pt, 146.0, 0.0, 6.283185, 1.0, ui.canvas.StrokeStyle { width: 1.0, ink: col_rgb(0x262523u32, 0.85) })
+                ctx.ring(c_pt, 212.0, 0.0, 6.283185, 1.0, ui.canvas.StrokeStyle { width: 1.0, ink: col_rgb(0x1E1D1Bu32, 0.7) })
+                // Slowly rotating crimson segmented reticle (echoing blood-lang.org orbital geometry)
+                let ret_st = ui.canvas.StrokeStyle {
+                    width: 1.6,
+                    ink: col_rgb(0xDC1F3Au32, 0.85),
+                    drift: ui.canvas.Drift.Spin { rad_per_s: 0.22 },
+                }
+                ctx.arc(c_pt, 152.0, 0.15, 0.72, ret_st)
+                ctx.arc(c_pt, 152.0, 3.29, 3.86, ret_st)
+                let ret_bone = ui.canvas.StrokeStyle {
+                    width: 1.1,
+                    ink: col_rgb(0xEFECE4u32, 0.45),
+                    drift: ui.canvas.Drift.Spin { rad_per_s: -0.14 },
+                }
+                ctx.arc(c_pt, 160.0, 1.4, 2.1, ret_bone)
+                ctx.arc(c_pt, 160.0, 4.54, 5.24, ret_bone)
+
+                // Subtle hairline crosshairs behind center hub
+                let hair = ui.canvas.StrokeStyle { width: 1.0, ink: col_rgb(0x22211Fu32, 0.7) }
+                ctx.line(ui.canvas.Pt.new(cx, 18.0), ui.canvas.Pt.new(cx, center_y - 12.0), hair)
+                ctx.line(ui.canvas.Pt.new(cx, center_y + card_h + 12.0), ui.canvas.Pt.new(cx, ch - 18.0), hair)
+
+                // Subtle pinpoint stars across obsidian canvas
+                for si in 0u64..28u64 {
+                    let sx = ((si * 137u64 + 41u64) % 850u64).to_f32() + 14.0
+                    let sy = ((si * 97u64 + 29u64) % 510u64).to_f32() + 14.0
+                    let scol = if si % 5 == 0 { col_rgb(0xDC1F3Au32, 0.55) } else { col_rgb(0xEFECE4u32, 0.35) }
+                    ctx.ring(ui.canvas.Pt.new(sx, sy), 1.0, 0.0, 6.283185, 1.0, ui.canvas.StrokeStyle { width: 1.2, ink: scol })
+                }
+
+                // Incoming Caller Curves (Left -> Center) in Bone Ivory + animated inward pulse
+                let in_step = 62.0f32
+                let in_total = if in_count > 0 { (in_count - 1).to_f32() * in_step } else { 0.0 }
+                let in_top = cy - in_total * 0.5
+                for i in 0..in_count {
+                    let y0 = in_top + i.to_f32() * in_step
+                    let p0 = ui.canvas.Pt.new(left_x + side_w, y0)
+                    let p1 = ui.canvas.Pt.new(center_x, cy)
+                    let c1 = ui.canvas.Pt.new(left_x + side_w + 58.0, y0)
+                    let c2 = ui.canvas.Pt.new(center_x - 58.0, cy)
+                    ctx.cubic_bezier(p0, c1, c2, p1, ui.canvas.StrokeStyle { width: 1.5, ink: col_rgb(0xD6D1C7u32, 0.52) })
+                    let mid = ui.canvas.Pt.new((p0.x + p1.x) * 0.5, (y0 + cy) * 0.5)
+                    let pulse_st = ui.canvas.StrokeStyle {
+                        width: 2.6,
+                        ink: c_bone(),
+                        drift: ui.canvas.Drift.Slide { period_ns: 2400000000u64 + i * 260000000u64 },
+                    }
+                    ctx.pulse(p0, mid, p1, 0.0, 0.24, 18.0, pulse_st)
+                    ctx.ring(p0, 3.2, 0.0, 6.283185, 1.0, ui.canvas.StrokeStyle { width: 1.6, ink: c_bone() })
+                }
+
+                // Outgoing Dependency Tendrils (Center -> Right) in glowing Arterial Crimson + outward pulse
+                let out_step = 62.0f32
+                let out_total = if out_count > 0 { (out_count - 1).to_f32() * out_step } else { 0.0 }
+                let out_top = cy - out_total * 0.5
+                for i in 0..out_count {
+                    let y1 = out_top + i.to_f32() * out_step
+                    let p0 = ui.canvas.Pt.new(center_x + card_w, cy)
+                    let p1 = ui.canvas.Pt.new(right_x, y1)
+                    let c1 = ui.canvas.Pt.new(center_x + card_w + 58.0, cy)
+                    let c2 = ui.canvas.Pt.new(right_x - 58.0, y1)
+                    // Soft crimson aura + crisp core
+                    ctx.cubic_bezier(p0, c1, c2, p1, ui.canvas.StrokeStyle { width: 5.0, ink: col_rgb(0xDC1F3Au32, 0.20) })
+                    ctx.cubic_bezier(p0, c1, c2, p1, ui.canvas.StrokeStyle { width: 1.6, ink: col_rgb(0xDC1F3Au32, 0.88) })
+                    let mid = ui.canvas.Pt.new((p0.x + p1.x) * 0.5, (cy + y1) * 0.5)
+                    let pulse_st = ui.canvas.StrokeStyle {
+                        width: 3.0,
+                        ink: c_crimson_hot(),
+                        drift: ui.canvas.Drift.Slide { period_ns: 1700000000u64 + i * 210000000u64 },
+                    }
+                    ctx.pulse(p0, mid, p1, 0.0, 0.28, 22.0, pulse_st)
+                    ctx.ring(p1, 3.4, 0.0, 6.283185, 1.0, ui.canvas.StrokeStyle { width: 1.8, ink: c_crimson_hot() })
+                }
+
+                // Luminous anchor flares on center hub left & right ports
+                if in_count > 0 {
+                    ctx.ring(ui.canvas.Pt.new(center_x, cy), 4.5, 0.0, 6.283185, 1.0, ui.canvas.StrokeStyle { width: 2.2, ink: c_bone() })
+                }
+                if out_count > 0 {
+                    let glow_port = ui.canvas.StrokeStyle {
+                        width: 4.0, ink: c_crimson_hot(),
+                        drift: ui.canvas.Drift.Breathe { period_ns: 1800000000u64, low: 0.45 },
+                    }
+                    ctx.ring(ui.canvas.Pt.new(center_x + card_w, cy), 6.0, 0.0, 6.283185, 1.0, glow_port)
+                    ctx.ring(ui.canvas.Pt.new(center_x + card_w, cy), 2.5, 0.0, 6.283185, 1.0, ui.canvas.StrokeStyle { width: 2.4, ink: c_bone() })
+                }
+            }
+
+            // Column captions inside focus view
+            v.col("cap-in-hdr", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: left_x, top: 14.0 } }) { mut v =>
+                v.text("t", "INCOMING CALLERS (${fg.callers.len()})", lbl_bone)
+            }
+            v.col("cap-out-hdr", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: right_x, top: 14.0 } }) { mut v =>
+                v.text("t", "OUTGOING DEPS (${fg.callees.len()})", lbl_crim)
+            }
+
+            // Left clickable caller cards
+            let in_card_st = v.style(ui.Style {
+                bg: .Some(c_card()),
+                hover_bg: .Some(c_hover()),
+                border_w: 1.0,
+                border: .Some(c_border()),
+                hover_border: .Some(c_bone()),
+                corners: ui.CornerShape.Sharp,
+                pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0 },
+            })
+            let in_step2 = 62.0f32
+            let in_top2 = cy - (if in_count > 0 { (in_count - 1).to_f32() * in_step2 } else { 0.0 }) * 0.5
+            for i in 0..in_count {
+                let link = fg.callers[i]
+                let n = m.nodes[link.node_idx]
+                let ny = in_top2 + i.to_f32() * in_step2 - side_h * 0.5
+                v.col_at("in-wrap", i, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: left_x, top: ny } }) { mut v =>
+                    v.col("card", ui.Box { w: .Fixed { pt: side_w }, h: .Fixed { pt: side_h }, gap: 2.0, style: in_card_st }) { mut v =>
+                        v.on_click(UiMsg.SelectCapNode(link.node_idx))
+                        v.row("top", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween }) { mut v =>
+                            v.text("name", n.capability, lbl_bone)
+                            v.text("w", "${link.weight}x", lbl_amber)
+                        }
+                        v.text("path", file_title(n.path), lbl_stone)
+                    }
+                }
+            }
+
+            // Right clickable dependency cards
+            let out_card_st = v.style(ui.Style {
+                bg: .Some(c_card()),
+                hover_bg: .Some(c_sel_bg()),
+                border_w: 1.0,
+                border: .Some(col_rgb(0x4F2029u32, 1.0)),
+                hover_border: .Some(c_crimson_hot()),
+                corners: ui.CornerShape.Sharp,
+                pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0 },
+            })
+            let out_step2 = 62.0f32
+            let out_top2 = cy - (if out_count > 0 { (out_count - 1).to_f32() * out_step2 } else { 0.0 }) * 0.5
+            for i in 0..out_count {
+                let link = fg.callees[i]
+                let n = m.nodes[link.node_idx]
+                let ny = out_top2 + i.to_f32() * out_step2 - side_h * 0.5
+                v.col_at("out-wrap", i, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: right_x, top: ny } }) { mut v =>
+                    v.col("card", ui.Box { w: .Fixed { pt: side_w }, h: .Fixed { pt: side_h }, gap: 2.0, style: out_card_st }) { mut v =>
+                        v.on_click(UiMsg.SelectCapNode(link.node_idx))
+                        v.row("top", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween }) { mut v =>
+                            v.text("name", n.capability, lbl_bone)
+                            v.text("w", "${link.weight}x", lbl_crim)
+                        }
+                        v.text("path", file_title(n.path), lbl_stone)
+                    }
+                }
+            }
+
+            // Center Hero Capability Frame (Bone border + 2px Crimson crown bar)
+            let hero_st = v.style(ui.Style {
+                bg: .Some(c_sel_bg()),
+                border_w: 1.5,
+                border: .Some(c_bone()),
+                corners: ui.CornerShape.Sharp,
+                shadow_blur: 24.0,
+                shadow_dy: 6.0,
+                shadow_alpha: 0.55,
+            })
+            let crown_st = v.style(ui.Style { bg: .Some(c_crimson()) })
+            let hero_title = v.style(ui.Style { color: .Some(c_bone()), font: display_font(18.0) })
+            let hero_path = v.style(ui.Style { color: .Some(c_bone_mid()), font: mono_font(11.0, false) })
+            v.col("hero-wrap", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: center_x, top: center_y } }) { mut v =>
+                v.col("hero", ui.Box { w: .Fixed { pt: card_w }, h: .Fixed { pt: card_h }, style: hero_st }) { mut v =>
+                    v.rect("crown", ui.Box { w: .Fill, h: .Fixed { pt: 3.0 }, style: crown_st })
+                    v.col("inner", ui.Box { w: .Fill, h: .Fill, gap: 4.0, pad: ui.Insets { left: 14.0, top: 10.0, right: 14.0, bottom: 10.0 }, justify: .SpaceBetween }) { mut v =>
+                        v.row("trow", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+                            v.text("cap", center_node.capability, hero_title)
+                            draw_ink_stamp(mut v, "lyr", tier_short(center_node.tier), c_crimson(), c_void())
+                        }
+                        v.text("pth", center_node.path, hero_path)
+                        v.row("stats", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween }) { mut v =>
+                            v.text("s1", "${center_node.symbols} sym", lbl_amber)
+                            v.text("s2", "${center_node.incoming} in · ${center_node.outgoing} out", lbl_bone)
+                            v.text("s3", "${center_node.tests} test", lbl_stone)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Bottom live telemetry strip
+        v.rect("bot-r", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
+        v.row("bot-bar", ui.Box {
+            w: .Fill, h: .Fixed { pt: 46.0 }, align: .Center, justify: .SpaceBetween,
+            pad: ui.Insets { left: 18.0, top: 0.0, right: 18.0, bottom: 0.0 },
+            style: v.style(ui.Style { bg: .Some(c_panel()) }),
+        }) { mut v =>
+            v.text("hint", "Click any caller or dependency node to traverse  ·  F toggles 4-tier Topology  ·  ${m.nodes.len()} capabilities, ${m.edges.len()} edges", lbl_stone)
+            let copy_st = v.style(ui.Style {
+                bg: .Some(c_bone()), hover_bg: .Some(c_amber()), color: .Some(c_void()),
+                corners: ui.CornerShape.Sharp, pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 6.0 },
+                font: mono_font(10.5, true),
+            })
+            v.button_styled("copy", "COPY EVIDENCE", copy_st, UiMsg.CopyEvidence)
+        }
+    }
+}
+
+// --- TOPOLOGY MODE GPU MAP (Whole-System 4-Tier Architecture Flow + Drag Pan + Wheel Zoom) ---
+priv fn draw_topology_map(s: AppState, mut v: ui.View<UiMsg>) {
+    let m = s.workspace.arch_map
+    let sel_idx = 0u64
+    if !s.v.rows.is_empty() {
+        let want = s.book.results[s.v.rows[s.v.selected]].id
+        for i in 0..m.nodes.len() {
+            if m.nodes[i].id == want { sel_idx = i; break }
+        }
+    }
+    let connected_in: Set<u64> = Set.new()
+    let connected_out: Set<u64> = Set.new()
+    for e in m.edges {
+        if e.to == sel_idx { connected_in.insert(e.from) }
+        if e.from == sel_idx { connected_out.insert(e.to) }
+    }
+
+    let zf = s.v.zoom.to_f32() / 100.0
+    let px_f = s.v.pan_x.to_f32()
+    let py_f = s.v.pan_y.to_f32()
+    let cw = 900.0f32
+    let ch = 540.0f32
+    let nw = 186.0f32 * zf
+    let nh = 54.0f32 * zf
+
+    let hud_st = v.style(ui.Style { bg: .Some(c_void()), pad: ui.Insets { left: 18.0, top: 0.0, right: 18.0, bottom: 0.0 } })
+    let rule_st = v.style(ui.Style { bg: .Some(c_rule()) })
+    let lbl_bone = v.style(ui.Style { color: .Some(c_bone()), font: mono_font(11.5, true) })
+    let lbl_stone = v.style(ui.Style { color: .Some(c_stone()), font: mono_font(10.5, false) })
+    let lbl_amber = v.style(ui.Style { color: .Some(c_amber()), font: mono_font(10.0, true) })
+    let mode_on = v.style(ui.Style {
+        bg: .Some(c_crimson()), color: .Some(c_void()), corners: ui.CornerShape.Rounded, radius: 2.0,
+        pad: ui.Insets { left: 10.0, top: 4.0, right: 10.0, bottom: 4.0 }, font: mono_font(10.5, true),
+    })
+    let mode_off = v.style(ui.Style {
+        bg: .Some(c_card()), hover_bg: .Some(c_hover()), border_w: 1.0, border: .Some(c_border()),
+        color: .Some(c_stone()), hover_color: .Some(c_bone()), corners: ui.CornerShape.Sharp,
+        pad: ui.Insets { left: 9.0, top: 4.0, right: 9.0, bottom: 4.0 }, font: mono_font(10.5, true),
+    })
+
+    v.col("topo-stage", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        // Top HUD with mode switcher & zoom controls
+        v.row("hud", ui.Box { w: .Fill, h: .Fixed { pt: 42.0 }, align: .Center, justify: .SpaceBetween, style: hud_st }) { mut v =>
+            v.row("hl", ui.Box { w: .Hug, h: .Fill, gap: 10.0, align: .Center }) { mut v =>
+                v.text("h1", "4-TIER TOPOLOGY", lbl_bone)
+                v.text("cnt", "${m.nodes.len()} nodes · ${m.edges.len()} edges", lbl_stone)
+            }
+            v.row("hr", ui.Box { w: .Hug, h: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                v.button_styled("zm", "-", mode_off, UiMsg.ZoomDelta(-15))
+                v.text("zp", "${s.v.zoom}%", lbl_bone)
+                v.button_styled("zpl", "+", mode_off, UiMsg.ZoomDelta(15))
+                v.button_styled("zr", "FIT [0]", mode_off, UiMsg.ResetView)
+                v.button_styled("mf", "FOCUS", mode_off, UiMsg.SetFocusMode(true))
+                v.button_styled("mt", "TOPOLOGY [F]", mode_on, UiMsg.SetFocusMode(false))
+            }
+        }
+        v.rect("hud-r", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
+
+        // Interactive Pannable/Zoomable GPU Topology Stack
+        let vp_st = v.style(ui.Style { bg: .Some(c_void()), clip_children: true })
+        v.stack("topo-vp", ui.Box { w: .Fill, h: .Fill, style: vp_st }) { mut v =>
+            v.on_drag(|ev| -> Option<UiMsg> {
+                if ev.kind is .Move { return .Some(UiMsg.Pan(ev.dx.to_i64(), ev.dy.to_i64())) }
+                .None
+            })
+            v.canvas("topo-canvas", ui.Size { w: cw, h: ch }) { mut ctx, _time =>
+                // Vertical 1px architectural tier dividers
+                let div_st = ui.canvas.StrokeStyle { width: 1.0, ink: col_rgb(0x1E1D1Bu32, 0.9) }
+                for t in 1u64..4u64 {
+                    let tx = ((24.0 + t.to_f32() * 236.0 - 22.0) + px_f) * zf
+                    ctx.line(ui.canvas.Pt.new(tx, 10.0), ui.canvas.Pt.new(tx, ch - 10.0), div_st)
+                }
+                // Pass 1: Quiet background dependency curves (zero spaghetti!)
+                let bg_st = ui.canvas.StrokeStyle { width: 1.0, ink: col_rgb(0x2B2927u32, 0.25) }
+                for e in m.edges {
+                    if e.from == sel_idx || e.to == sel_idx { continue }
+                    let a = m.nodes[e.from]
+                    let b = m.nodes[e.to]
+                    let x1 = (a.wx.to_f32() + px_f) * zf + nw * 0.5
+                    let y1 = (a.wy.to_f32() + py_f) * zf + nh * 0.5
+                    let x2 = (b.wx.to_f32() + px_f) * zf + nw * 0.5
+                    let y2 = (b.wy.to_f32() + py_f) * zf + nh * 0.5
+                    let mx = (x1 + x2) * 0.5
+                    ctx.cubic_bezier(ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(mx, y1), ui.canvas.Pt.new(mx, y2), ui.canvas.Pt.new(x2, y2), bg_st)
+                }
+                // Pass 2: Highlighted incoming (Bone Ivory) & outgoing (Arterial Crimson + animated Drift.Slide!)
+                // Smart port routing: left->right uses right->left ports, right->left uses left->right ports,
+                // and same-tier edges arc gracefully along the right gutter instead of cutting behind cards.
+                for e in m.edges {
+                    if e.from != sel_idx && e.to != sel_idx { continue }
+                    let a = m.nodes[e.from]
+                    let b = m.nodes[e.to]
+                    let ax = (a.wx.to_f32() + px_f) * zf
+                    let ay = (a.wy.to_f32() + py_f) * zf + nh * 0.5
+                    let bx = (b.wx.to_f32() + px_f) * zf
+                    let by = (b.wy.to_f32() + py_f) * zf + nh * 0.5
+                    let x1 = if a.tier < b.tier || a.tier == b.tier { ax + nw } else { ax }
+                    let x2 = if a.tier < b.tier { bx } else { bx + nw }
+                    let c1x = if a.tier == b.tier { x1 + 42.0 * zf } else { (x1 + x2) * 0.5 }
+                    let c2x = if a.tier == b.tier { x2 + 42.0 * zf } else { (x1 + x2) * 0.5 }
+                    let p0 = ui.canvas.Pt.new(x1, ay)
+                    let p1 = ui.canvas.Pt.new(x2, by)
+                    let c1 = ui.canvas.Pt.new(c1x, ay)
+                    let c2 = ui.canvas.Pt.new(c2x, by)
+                    let mid = ui.canvas.Pt.new(if a.tier == b.tier { x1 + 42.0 * zf } else { (x1 + x2) * 0.5 }, (ay + by) * 0.5)
+                    if e.from == sel_idx {
+                        ctx.cubic_bezier(p0, c1, c2, p1, ui.canvas.StrokeStyle { width: 6.0, ink: col_rgb(0xDC1F3Au32, 0.28) })
+                        ctx.cubic_bezier(p0, c1, c2, p1, ui.canvas.StrokeStyle { width: 2.0, ink: c_crimson() })
+                        ctx.pulse(p0, mid, p1, 0.0, 0.30, 22.0, ui.canvas.StrokeStyle {
+                            width: 3.2, ink: c_crimson_hot(), drift: ui.canvas.Drift.Slide { period_ns: 1700000000u64 },
+                        })
+                        ctx.ring(p1, 3.2, 0.0, 6.283185, 1.0, ui.canvas.StrokeStyle { width: 1.6, ink: c_crimson_hot() })
+                    } else {
+                        ctx.cubic_bezier(p0, c1, c2, p1, ui.canvas.StrokeStyle { width: 4.0, ink: col_rgb(0xEFECE4u32, 0.16) })
+                        ctx.cubic_bezier(p0, c1, c2, p1, ui.canvas.StrokeStyle { width: 1.8, ink: col_rgb(0xEFECE4u32, 0.85) })
+                        ctx.pulse(p0, mid, p1, 0.0, 0.24, 18.0, ui.canvas.StrokeStyle {
+                            width: 2.6, ink: c_bone(), drift: ui.canvas.Drift.Slide { period_ns: 2300000000u64 },
+                        })
+                        ctx.ring(p0, 3.0, 0.0, 6.283185, 1.0, ui.canvas.StrokeStyle { width: 1.5, ink: c_bone() })
+                    }
+                }
+            }
+
+            // Tier Column Headers
+            for t in 0u64..4u64 {
+                let hx = ((24.0 + t.to_f32() * 236.0) + px_f) * zf
+                let hy = (18.0 + py_f) * zf
+                if hx > -160.0 && hx < cw && hy > -24.0 && hy < ch {
+                    let th_st = v.style(ui.Style { color: .Some(if t == 0 { c_amber() } else { c_stone() }), font: mono_font(10.5, true) })
+                    v.col_at("thdr", t, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: hx, top: hy } }) { mut v =>
+                        v.text("t", tier_label(t), th_st)
+                    }
+                }
+            }
+
+            // Interactive Capability Cards
+            let st_sel = v.style(ui.Style {
+                bg: .Some(c_sel_bg()), border_w: 1.5, border: .Some(c_crimson_hot()),
+                corners: ui.CornerShape.Sharp, pad: ui.Insets { left: 9.0, top: 6.0, right: 8.0, bottom: 5.0 },
+            })
+            let st_in = v.style(ui.Style {
+                bg: .Some(c_card()), hover_bg: .Some(c_hover()), border_w: 1.0, border: .Some(c_bone()),
+                corners: ui.CornerShape.Sharp, pad: ui.Insets { left: 9.0, top: 6.0, right: 8.0, bottom: 5.0 },
+            })
+            let st_out = v.style(ui.Style {
+                bg: .Some(c_card()), hover_bg: .Some(c_sel_bg()), border_w: 1.0, border: .Some(c_crimson()),
+                corners: ui.CornerShape.Sharp, pad: ui.Insets { left: 9.0, top: 6.0, right: 8.0, bottom: 5.0 },
+            })
+            let st_dim = v.style(ui.Style {
+                bg: .Some(col_rgb(0x111110u32, 0.92)), hover_bg: .Some(c_hover()), border_w: 1.0, border: .Some(c_rule()),
+                hover_border: .Some(c_stone()), corners: ui.CornerShape.Sharp,
+                pad: ui.Insets { left: 9.0, top: 6.0, right: 8.0, bottom: 5.0 },
+            })
+
+            for i in 0..m.nodes.len() {
+                let n = m.nodes[i]
+                let sx = (n.wx.to_f32() + px_f) * zf
+                let sy = (n.wy.to_f32() + py_f) * zf
+                if sx + nw < 0.0 || sy + nh < 0.0 || sx > cw || sy > ch { continue }
+                let is_sel = i == sel_idx
+                let is_in = connected_in.contains(i)
+                let is_out = connected_out.contains(i)
+                let cst = if is_sel { st_sel } else if is_out { st_out } else if is_in { st_in } else { st_dim }
+                let cap_t = v.style(ui.Style {
+                    color: .Some(if is_sel || is_in || is_out { c_bone() } else { c_stone() }),
+                    font: mono_font(if zf < 0.8 { 10.0 } else { 11.5 }, is_sel || is_in || is_out),
+                })
+                let sub_t = v.style(ui.Style {
+                    color: .Some(if is_sel { c_crimson_hot() } else if is_out { c_crimson() } else if is_in { c_amber() } else { c_dim() }),
+                    font: tab_font(if zf < 0.8 { 9.0 } else { 10.0 }),
+                })
+                v.col_at("tnode", i, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: sx, top: sy } }) { mut v =>
+                    v.col("c", ui.Box { w: .Fixed { pt: nw }, h: .Fixed { pt: nh }, gap: 2.0, style: cst }) { mut v =>
+                        v.on_click(UiMsg.SelectCapNode(i))
+                        v.text("name", n.capability, cap_t)
+                        v.text("meta", "${n.symbols} sym · ${n.incoming} in · ${n.outgoing} out", sub_t)
+                    }
+                }
+            }
+        }
+        v.on_input(|move ev| -> ui.Reply<UiMsg> {
+            match move ev.kind {
+                .Wheel { dy, .. } => {
+                    if dy < 0.0 { return .Send(UiMsg.ZoomDelta(12)) }
+                    if dy > 0.0 { return .Send(UiMsg.ZoomDelta(-12)) }
+                    .Take
+                }
+                _ => .Pass,
+            }
+        })
+
+        // Selected node inspector footer
+        v.rect("tb-r", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
+        if sel_idx < m.nodes.len() {
+            let sel = m.nodes[sel_idx]
+            v.row("tb-foot", ui.Box {
+                w: .Fill, h: .Fixed { pt: 46.0 }, align: .Center, justify: .SpaceBetween,
+                pad: ui.Insets { left: 18.0, top: 0.0, right: 18.0, bottom: 0.0 },
+                style: v.style(ui.Style { bg: .Some(c_panel()) }),
+            }) { mut v =>
+                v.row("fl", ui.Box { w: .Hug, h: .Fill, gap: 10.0, align: .Center }) { mut v =>
+                    draw_ink_stamp(mut v, "s-st", std.text.upper(sel.status), if sel.status == "canonical" { c_bone() } else { c_crimson() }, c_void())
+                    v.text("p", "${sel.capability}  ->  ${sel.path}", lbl_bone)
+                    v.text("m", "${sel.symbols} sym · ${sel.incoming} in · ${sel.outgoing} out · ${sel.tests} test", lbl_amber)
+                }
+                v.text("dr", "Drag to pan · Wheel to zoom · F for Focus", lbl_stone)
+            }
+        }
+    }
+}
+
+// --- BLOOD-STYLE EDITORIAL DASHBOARD WITH GPU DIAGONAL HATCHED METRIC BARS ---
+priv fn draw_hatched_metric(mut v: ui.View<UiMsg>, key: str, label: str, metric: str, pct: u64, accent: ui.Color) {
+    let clamped = std.num.min(100u64,pct)
+    let lbl_st = v.style(ui.Style { color: .Some(c_bone_mid()), font: mono_font(11.5, false) })
+    let val_st = v.style(ui.Style { color: .Some(accent), font: tab_font(12.0) })
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: 14.0, align: .Center }) { mut v =>
+        v.col("lbox", ui.Box { w: .Fixed { pt: 210.0 }, h: .Hug }) { mut v => v.text("l", label, lbl_st) }
+        v.canvas("bar", ui.Size { w: 420.0, h: 16.0 }) { mut ctx, _t =>
+            let bw = 420.0f32
+            let bh = 16.0f32
+            let fill_x = bw * (clamped.to_f32() / 100.0)
+            // Diagonal hatched track (45-degree strokes like blood-lang.org benchmark bars)
+            let track_st = ui.canvas.StrokeStyle { width: 1.2, ink: col_rgb(0x2A2927u32, 1.0) }
+            let fill_st = ui.canvas.StrokeStyle { width: 2.2, ink: accent }
+            let x = -bh
+            while x < bw + bh {
+                let ax = x
+                let bx = x + bh
+                let is_fill = (ax + bh * 0.5) <= fill_x
+                ctx.line(ui.canvas.Pt.new(ax, bh), ui.canvas.Pt.new(bx, 0.0), if is_fill { fill_st } else { track_st })
+                x += 5.5
+            }
+            // Razor-sharp top highlight rule over filled segment
+            if fill_x > 2.0 {
+                ctx.line(ui.canvas.Pt.new(0.0, 1.0), ui.canvas.Pt.new(fill_x, 1.0), ui.canvas.StrokeStyle { width: 1.6, ink: c_bone() })
+            }
+        }
+        v.text("v", metric, val_st)
+    }
+}
+
+priv fn draw_kpi_cell(mut v: ui.View<UiMsg>, key: str, label: str, big: str, accent: ui.Color) {
+    let k_st = v.style(ui.Style { color: .Some(c_stone()), font: mono_font(10.0, true) })
+    let v_st = v.style(ui.Style { color: .Some(accent), font: display_font(24.0) })
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 4.0, pad: ui.Insets { left: 16.0, top: 14.0, right: 16.0, bottom: 14.0 } }) { mut v =>
+        v.text("k", label, k_st)
+        v.text("v", big, v_st)
+    }
+}
+
+priv fn draw_dashboard_view(s: AppState, mut v: ui.View<UiMsg>) {
+    let st = s.workspace.dash
+    let rule_st = v.style(ui.Style { bg: .Some(c_rule()) })
+    let head_st = v.style(ui.Style { color: .Some(c_bone()), font: display_font(20.0) })
+    let sub_st = v.style(ui.Style { color: .Some(c_stone()), font: mono_font(11.5, false) })
+    let sec_st = v.style(ui.Style { color: .Some(c_bone()), font: mono_font(11.5, true) })
+    let body_st = v.style(ui.Style { color: .Some(c_bone_mid()), font: mono_font(12.0, false) })
+    let crim_st = v.style(ui.Style { color: .Some(c_crimson_hot()), font: mono_font(12.0, true) })
+    let amb_st = v.style(ui.Style { color: .Some(c_amber()), font: mono_font(12.0, true) })
+
+    let owner_pct = if st.capabilities_total > 0 {
+        ((st.capabilities_total - std.num.min(st.capabilities_total,st.overlap_risks)) * 100) / st.capabilities_total
+    } else { 100u64 }
+    let cite_total = st.notes_active + st.notes_review
+    let cite_pct = if cite_total > 0 { (st.notes_active * 100) / cite_total } else { 100u64 }
+    let cov_pct = if st.files_source + st.files_gaps > 0 { (st.files_source * 100) / (st.files_source + st.files_gaps) } else { 100u64 }
+
+    v.scroll("dash-scroll", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(c_void()) }) }) { mut v =>
+        v.col("dash", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(24.0), gap: 20.0 }) { mut v =>
+            // Editorial header band
+            v.row("dh", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+                v.col("dhl", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
+                    v.text("t", "WORKSPACE TELEMETRY", head_st)
+                    v.text("s", "${st.project}   //   ${st.revision}   //   100% local, zero cloud", sub_st)
+                }
+                draw_ink_stamp(mut v, "d-st", "APPEND-ONLY · SHA-256", c_crimson(), c_void())
+            }
+            v.rect("r1", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
+
+            // Stark hairline-divided KPI band (NO rounded SaaS boxes!)
+            v.row("kpis", ui.Box { w: .Fill, h: .Hug, style: v.style(ui.Style { bg: .Some(c_panel()), border_w: 1.0, border: .Some(c_rule()), corners: ui.CornerShape.Sharp }) }) { mut v =>
+                draw_kpi_cell(mut v, "k1", "CAPABILITIES", "${st.capabilities_total}", c_bone())
+                v.rect("v1", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: rule_st })
+                draw_kpi_cell(mut v, "k2", "PARSED SYMBOLS", "${st.symbols_total}", c_amber())
+                v.rect("v2", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: rule_st })
+                draw_kpi_cell(mut v, "k3", "SOURCE FILES", "${st.files_source}", c_bone())
+                v.rect("v3", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: rule_st })
+                draw_kpi_cell(mut v, "k4", "INBOX PENDING", "${st.inbox_pending}", if st.inbox_pending > 0 { c_crimson_hot() } else { c_stone() })
+                v.rect("v4", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: rule_st })
+                draw_kpi_cell(mut v, "k5", "LIVE SESSIONS", "${st.sessions_active}", if st.lease_conflicts > 0 { c_crimson_hot() } else { c_amber() })
+            }
+
+            // BLOOD-style diagonal hatched health & efficiency band
+            v.col("bars", ui.Box { w: .Fill, h: .Hug, gap: 10.0, pad: ui.Insets { left: 18.0, top: 16.0, right: 18.0, bottom: 16.0 },
+                style: v.style(ui.Style { bg: .Some(c_panel()), border_w: 1.0, border: .Some(c_rule()), corners: ui.CornerShape.Sharp }) }) { mut v =>
+                v.text("bh", "ARCHITECTURAL HEALTH  //  DIAGONAL BENCHMARKS", sec_st)
+                draw_hatched_metric(mut v, "b1", "context-diet precision", "${st.diet_precision}%", st.diet_precision, c_crimson())
+                draw_hatched_metric(mut v, "b2", "canonical ownership", "${owner_pct}% (${st.overlap_risks} risk)", owner_pct, c_bone())
+                draw_hatched_metric(mut v, "b3", "index coverage", "${cov_pct}% (${st.files_gaps} gap)", cov_pct, c_amber())
+                draw_hatched_metric(mut v, "b4", "citation integrity", "${cite_pct}% (${st.notes_active} active)", cite_pct, c_crimson_hot())
+            }
+
+            // 2-Column Editorial Operational Bands
+            v.row("ops", ui.Box { w: .Fill, h: .Hug, gap: 16.0 }) { mut v =>
+                let box_st = v.style(ui.Style { bg: .Some(c_panel()), border_w: 1.0, border: .Some(c_rule()), corners: ui.CornerShape.Sharp, pad: ui.Insets.all(16.0) })
+                v.col("op-l", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: box_st }) { mut v =>
+                    v.text("h", "LIVE GIT & MECHANICAL FACTS", sec_st)
+                    v.rect("d", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
+                    v.text("g", "branch: ${st.git_label}", amb_st)
+                    v.text("t", "${st.last_test}", body_st)
+                    v.text("r", "auto-distilled rules: ${st.rules_proposed} proposed · ${st.rules_retire} retire", sub_st)
+                }
+                v.col("op-r", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: box_st }) { mut v =>
+                    v.text("h", "MULTI-HARNESS COORDINATION", sec_st)
+                    v.rect("d", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
+                    v.text("s", "${st.sessions_active} active session(s) · ${st.lease_conflicts} lease overlap(s)", if st.lease_conflicts > 0 { crim_st } else { amb_st })
+                    v.text("ho", "latest handoff: ${st.last_handoff}", body_st)
+                    v.text("iw", "interrupted record parts: ${st.interrupted_writes} · crash-safe receipts active", sub_st)
+                }
+            }
+        }
+    }
+}
+
+// --- EDITORIAL DETAIL SHEET (INBOX, NOTES, TIMELINE, CODE, FILES) ---
+priv fn draw_detail_view(s: AppState, mut v: ui.View<UiMsg>) {
+    let rule_st = v.style(ui.Style { bg: .Some(c_rule()) })
+    let sheet_st = v.style(ui.Style { bg: .Some(c_void()) })
+    let head_st = v.style(ui.Style { color: .Some(c_bone()), font: display_font(21.0) })
+    let by_st = v.style(ui.Style { color: .Some(c_stone()), font: mono_font(11.5, false) })
+    let body_st = v.style(ui.Style { color: .Some(c_bone_mid()), font: mono_font(13.0, false) })
+    let sec_st = v.style(ui.Style { color: .Some(c_bone()), font: mono_font(11.0, true) })
+    let loc_st = v.style(ui.Style { color: .Some(c_amber()), font: tab_font(11.5) })
+    let issue_st = v.style(ui.Style { color: .Some(c_crimson_hot()), font: mono_font(11.5, true) })
+
+    let accept_btn = v.style(ui.Style {
+        bg: .Some(c_crimson()), hover_bg: .Some(c_crimson_hot()), color: .Some(c_void()),
+        corners: ui.CornerShape.Rounded, radius: 2.0,
+        pad: ui.Insets { left: 16.0, top: 8.0, right: 16.0, bottom: 8.0 }, font: mono_font(11.5, true),
+    })
+    let reject_btn = v.style(ui.Style {
+        bg: .Some(c_card()), hover_bg: .Some(c_crimson_bg()), border_w: 1.0, border: .Some(c_crimson()),
+        color: .Some(c_crimson_hot()), corners: ui.CornerShape.Sharp,
+        pad: ui.Insets { left: 16.0, top: 8.0, right: 16.0, bottom: 8.0 }, font: mono_font(11.5, true),
+    })
+    let undo_btn = v.style(ui.Style {
+        bg: .Some(c_card()), hover_bg: .Some(c_hover()), border_w: 1.0, border: .Some(c_amber()),
+        color: .Some(c_amber()), corners: ui.CornerShape.Sharp,
+        pad: ui.Insets { left: 16.0, top: 8.0, right: 16.0, bottom: 8.0 }, font: mono_font(11.5, true),
+    })
+    let copy_btn = v.style(ui.Style {
+        bg: .Some(c_bone()), hover_bg: .Some(c_amber()), color: .Some(c_void()),
+        corners: ui.CornerShape.Sharp,
+        pad: ui.Insets { left: 14.0, top: 8.0, right: 14.0, bottom: 8.0 }, font: mono_font(11.0, true),
+    })
+
+    v.scroll("det-scroll", ui.Box { w: .Fill, h: .Fill, style: sheet_st }) { mut v =>
+        v.col("det", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(28.0), gap: 16.0 }) { mut v =>
+            if s.v.unavailable {
+                v.text("u1", "VIEW UNAVAILABLE", head_st)
+                v.text("u2", "Check access to the approved project and citations. Marrow only reopens verified revisions. Press Ctrl R to retry.", body_st)
+                return
+            }
+            if s.v.rows.is_empty() {
+                v.text("e1", "NOTHING QUEUED HERE", head_st)
+                v.text("e2", "Switch tabs above or press Escape to clear the filter.", by_st)
+                return
+            }
+            let f = s.book.results[s.v.rows[s.v.selected]]
+            let stamp_bg = if f.status == "pending" || f.status == "review" { c_crimson() }
+                else if f.status == "recorded" { c_amber() } else { c_bone() }
+
+            // Eyebrow & ink-stamp
+            v.row("eyebrow", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                draw_ink_stamp(mut v, "st", status_stamp_label(f), stamp_bg, c_void())
+                v.text("top", "${f.topic}   //   ${f.id}", by_st)
+            }
+            v.text("title", f.title, head_st)
+            v.text("byline", f.byline, by_st)
+            v.text("summary", f.summary, body_st)
+
+            // Dependency / issue banner
+            if !f.issues.is_empty() || f.replaces != "" || !f.depends.is_empty() {
+                let banner_st = v.style(ui.Style {
+                    bg: .Some(if !f.issues.is_empty() { c_crimson_bg() } else { c_panel() }),
+                    border_w: 1.0, border: .Some(if !f.issues.is_empty() { c_crimson() } else { c_border() }),
+                    corners: ui.CornerShape.Sharp, pad: ui.Insets.all(12.0),
+                })
+                v.col("banner", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: banner_st }) { mut v =>
+                    for iss in f.issues { v.text("i", "! $iss", issue_st) }
+                    if f.replaces != "" { v.text("rep", "replaces: ${f.replaces}", loc_st) }
+                    if !f.depends.is_empty() { v.text("dep", "depends on: ${std.text.join(f.depends, ", ")}", by_st) }
+                }
+            }
+
+            v.rect("sep1", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
+
+            // Sources / Citations table
+            v.text("sh", "VERIFIED SOURCES & LOCATORS (${f.locators.len()})", sec_st)
+            v.col("locs", ui.Box {
+                w: .Fill, h: .Hug, gap: 6.0, pad: ui.Insets.all(14.0),
+                style: v.style(ui.Style { bg: .Some(c_panel()), border_w: 1.0, border: .Some(c_rule()), corners: ui.CornerShape.Sharp }),
+            }) { mut v =>
+                for li in 0..f.locators.len() {
+                    v.text("l-$li", "↳  ${short_link(f.locators[li])}", loc_st)
+                }
+            }
+
+            // Action bar (1-click Accept / Reject / Reverse / Copy Evidence)
+            v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                if s.v.can_review && s.v.inbox_view && s.v.mode == 0 && f.status == "pending" {
+                    v.button_styled("acc", "ACCEPT  [CTRL A]", accept_btn, UiMsg.AcceptSelected)
+                    v.button_styled("rej", "REJECT  [CTRL X]", reject_btn, UiMsg.RejectSelected)
+                } else if s.v.can_review && !s.v.inventory && !s.v.inbox_view && s.v.mode == 0 && f.status == "recorded" {
+                    v.button_styled("rev", "UNDO / REVERSE  [CTRL Z]", undo_btn, UiMsg.ReverseSelected)
+                }
+                v.button_styled("cpy", "COPY EVIDENCE  [ENTER]", copy_btn, UiMsg.CopyEvidence)
+            }
+            v.text("trust", s.book.trust, by_st)
+        }
+    }
+}
+
+priv fn draw_app(s: AppState, mut v: ui.View<UiMsg>) {
+    let root_st = v.style(ui.Style { bg: .Some(c_void()) })
+    let rule_st = v.style(ui.Style { bg: .Some(c_rule()) })
+
+    // Global keyboard shortcuts (automatically yield to focused search input)
+    let no_mod = ui.Mods {}
+    let ctrl = ui.Mods { ctrl: true }
+    v.key(ui.KeyIn.Up, no_mod, UiMsg.MoveDelta(-1))
+    v.key(ui.KeyIn.Down, no_mod, UiMsg.MoveDelta(1))
+    v.key(ui.KeyIn.Escape, no_mod, UiMsg.ClearSearch)
+    v.key(ui.KeyIn.Enter, no_mod, UiMsg.CopyEvidence)
+    v.key(ui.KeyIn.Char { ch: 102u32 }, no_mod, UiMsg.ToggleFocusMode) // 'f'
+    v.key(ui.KeyIn.Char { ch: 43u32 }, no_mod, UiMsg.ZoomDelta(15))    // '+'
+    v.key(ui.KeyIn.Char { ch: 61u32 }, no_mod, UiMsg.ZoomDelta(15))    // '='
+    v.key(ui.KeyIn.Char { ch: 45u32 }, no_mod, UiMsg.ZoomDelta(-15))   // '-'
+    v.key(ui.KeyIn.Char { ch: 48u32 }, no_mod, UiMsg.ResetView)        // '0'
+    v.key(ui.KeyIn.Left, no_mod, UiMsg.Pan(60, 0))
+    v.key(ui.KeyIn.Right, no_mod, UiMsg.Pan(-60, 0))
+    v.key(ui.KeyIn.Char { ch: 114u32 }, ctrl, UiMsg.Recheck)           // Ctrl R
+    v.key(ui.KeyIn.Char { ch: 112u32 }, ctrl, UiMsg.ToggleWatch)       // Ctrl P
+    v.key(ui.KeyIn.Char { ch: 97u32 }, ctrl, UiMsg.AcceptSelected)     // Ctrl A
+    v.key(ui.KeyIn.Char { ch: 120u32 }, ctrl, UiMsg.RejectSelected)    // Ctrl X
+    v.key(ui.KeyIn.Char { ch: 122u32 }, ctrl, UiMsg.ReverseSelected)   // Ctrl Z
+    v.key(ui.KeyIn.Char { ch: 49u32 }, ctrl, UiMsg.SubTab(0))          // Ctrl 1
+    v.key(ui.KeyIn.Char { ch: 50u32 }, ctrl, UiMsg.SubTab(1))          // Ctrl 2
+    v.key(ui.KeyIn.Char { ch: 51u32 }, ctrl, UiMsg.SubTab(2))          // Ctrl 3
+    v.key(ui.KeyIn.Char { ch: 52u32 }, ctrl, UiMsg.SubTab(3))          // Ctrl 4
+    v.key(ui.KeyIn.Char { ch: 53u32 }, ctrl, UiMsg.Nav(4))             // Ctrl 5 Notes
+    v.key(ui.KeyIn.Char { ch: 55u32 }, ctrl, UiMsg.Nav(5))             // Ctrl 7 Code
+    v.key(ui.KeyIn.Char { ch: 56u32 }, ctrl, UiMsg.Nav(3))             // Ctrl 8 Inbox
+    v.key(ui.KeyIn.Char { ch: 57u32 }, ctrl, UiMsg.Nav(0))             // Ctrl 9 Map
+
+    v.col("marrow-root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        draw_topbar(s, mut v)
+        v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            draw_rail(s, mut v)
+            v.rect("rail-rule", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: rule_st })
+            v.col("main-stage", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                if s.v.map_view && s.v.mode == 0 {
+                    if s.v.focus_mode { draw_focus_map(s, mut v) }
+                    else { draw_topology_map(s, mut v) }
+                } else if s.v.map_view && s.v.mode == 1 {
+                    draw_dashboard_view(s, mut v)
+                } else {
+                    draw_detail_view(s, mut v)
+                }
+            }
+        }
+    }
+}
+
+pub fn notebook(project: LocalProject) -> bool
+    needs { FileReader, Watcher, ui.WindowHost, Folder, IndexDisk, std.sys.Fs }
+    fails { Problem, std.Malformed, std.json.Bad } {
     let monitor = Monitor { files:Map.new(), dirty:Set.new() }
-    if Window.open("Marrow   /   Workspace",0x292A33,0xFBF2E4) == 0 { fail Problem.Incomplete }
-    defer disconnect(mut monitor)
     let workspace = WorkspaceView { viewing:!project.workspace.is_none() }
     let v = Notebook { rows:[],inventory:workspace.viewing,can_switch:workspace.viewing && has_notes(project),
         can_inbox:!project.workspace.is_none(),can_review:project.records != "" && project.reviewer != "" }
@@ -305,272 +1420,35 @@ pub fn notebook(project: LocalProject) -> bool needs { FileReader, Window, Folde
     } else if project.start_view == "inbox" && !project.workspace.is_none() {
         workspace.inbox_view = true; v.inbox_view = true
     } else if project.start_view == "map" && !project.workspace.is_none() {
-        workspace.map_view = true; v.map_view = true; v.mode = 0
+        workspace.map_view = true; v.map_view = true; v.mode = 0; v.focus_mode = true
+    } else if project.start_view == "topology" && !project.workspace.is_none() {
+        workspace.map_view = true; v.map_view = true; v.mode = 0; v.focus_mode = false
     } else if project.start_view == "dashboard" && !project.workspace.is_none() {
         workspace.map_view = true; v.map_view = true; v.mode = 1
     } else if project.start_view == "timeline" && !project.workspace.is_none() {
         workspace.map_view = true; v.map_view = true; v.mode = 2
     }
     let book = live_answer(project,mut workspace,v.mode,mut monitor)?
-    let event: [u64;6] = [0,0,0,0,0,0]
-    let held = ""
-    let held_offset = 0u64
-    let held_page = 0u64
-    find_notes(mut v,book)
-    loop {
-        let action = Window.next(mut event)
-        if action == 0 { break }
-        let w = event[0]
-        let h = event[1]
-        if w < 800 || h < 600 { continue }
-        let x = event[2]
-        let y = event[3]
-        let left = w * 43 / 100
-        let page = (h-302)/68
-        let step = (left-54)/4
-        let automatic = action == 12
-        let toggle = action == 13 || (action == 3 && x >= 30 && x < left-24 && y >= h-40 && y < h-10)
-        let recheck = action == 14 || (action == 3 && x >= left && x < w-255 && y >= h-39 && y < h-9)
-        if automatic && !has_updates(mut monitor) { continue }
-        if toggle {
-            monitor.paused = !monitor.paused
-            monitor.sweep = true
+    let state = AppState { project:project.clone(),workspace:move workspace,monitor:move monitor,v:move v,book:move book }
+    reload_state(mut state,false)
+    select_best_hub(mut state)
+
+    let r = ui.app.Runner.open<ui.app.Main, UiMsg>()
+    defer r.close()
+    let win_title = "Marrow   //   ${state.book.project}"
+    while r.next(
+        mut state,
+        |_st, mut sh| {
+            sh.window(ui.app.MAIN, win_title, 1220.0, 790.0)
+            sh.every("recheck", std.time.Duration { ns: 750000000i64 }, UiMsg.Tick)
+        },
+        |_id, st, mut view| {
+            draw_app(st, mut view)
+        },
+        |mut st, move msg, mut _cmds| {
+            apply_msg(mut st, move msg)
         }
-        if recheck || action == 11 || action == 10 { monitor.sweep = true }
-        let changed = false
-        v.notice = ""
-        let reserve = if v.can_switch { 94u64 } else { 0u64 }
-        let code_slot = if v.inventory || v.can_switch { 84u64 } else { 0u64 }
-        let inbox_slot = if v.can_inbox { 102u64 } else { 0u64 }
-        let jump_map = v.can_inbox && (action == 22 || (action == 3 && x >= left+reserve+code_slot+inbox_slot+4 && x < left+reserve+code_slot+inbox_slot+82 && y >= 25 && y < 63))
-        let jump_inbox = v.can_inbox && (action == 18 || (action == 3 && x >= left+reserve+code_slot+4 && x < left+reserve+code_slot+100 && y >= 25 && y < 63))
-        let jump_code = (v.inventory || v.can_switch) && (action == 17 || (action == 3 && x >= left+reserve+4 && x < left+reserve+82 && y >= 25 && y < 63))
-        let linked = v.inventory && !v.exploring && !v.inbox_view && !v.map_view && v.can_switch && !v.rows.is_empty() &&
-            !book.results[v.rows[v.selected]].issues.is_empty() &&
-            (action == 16 || (action == 3 && x >= left+31 && x < w-60 && y >= 384 && y < 416))
-        if jump_map {
-            v.map_view = !v.map_view
-            workspace.map_view = v.map_view
-            v.inbox_view = false
-            workspace.inbox_view = false
-            v.exploring = false
-            workspace.exploring = false
-            v.mode = 0
-            v.filter = ""
-            Window.clear_search()
-            monitor.sweep = true
-            changed = true
-        } else if jump_inbox {
-            v.map_view = false
-            workspace.map_view = false
-            v.inbox_view = !v.inbox_view
-            workspace.inbox_view = v.inbox_view
-            v.exploring = false
-            workspace.exploring = false
-            v.mode = 0
-            v.filter = ""
-            Window.clear_search()
-            monitor.sweep = true
-            changed = true
-        } else if jump_code {
-            v.map_view = false
-            workspace.map_view = false
-            v.inbox_view = false
-            workspace.inbox_view = false
-            v.inventory = true
-            workspace.viewing = true
-            v.exploring = !v.exploring
-            workspace.exploring = v.exploring
-            workspace.pivot = ""
-            v.pivot = ""
-            v.mode = 0
-            v.filter = ""
-            Window.clear_search()
-            monitor.sweep = true
-            changed = true
-        } else if linked || (v.can_switch && (action == 15 || (action == 3 && x >= left+4 && x < left+92 && y >= 25 && y < 63))) {
-            v.map_view = false
-            workspace.map_view = false
-            v.inbox_view = false
-            workspace.inbox_view = false
-            v.exploring = false
-            workspace.exploring = false
-            v.focus_file = ""
-            if linked {
-                let picked = book.results[v.rows[v.selected]]
-                if !picked.changes.is_empty() { v.focus_file = picked.changes[0].file.clone() }
-            }
-            Window.clear_search()
-            v.filter = ""
-            workspace.viewing = !workspace.viewing
-            v.inventory = workspace.viewing
-            v.mode = if linked { 2 } else { 0 }
-            changed = true
-        } else if v.can_review && !v.unavailable && !v.rows.is_empty() && v.inbox_view && v.mode == 0 &&
-            (action == 19 || action == 20 || (action == 3 && y >= h-132 && y < h-100 && x >= left+31 && x < left+359)) {
-            let sel = book.results[v.rows[v.selected]]
-            if sel.status == "pending" {
-                let is_accept = action == 19 || (action == 3 && x < left+195)
-                let act = if is_accept { "accept" } else { "reject" }
-                let why = if is_accept { "Approved in Marrow Desktop" } else { "Dismissed in Marrow Desktop" }
-                let pub_res: Option<RecordReceipt> = try publish_record(project,RecordAction { action:move act,actor:project.reviewer.clone(),target:sel.id.clone(),reason:move why })
-                if pub_res.is_some() {
-                    v.notice = if is_accept { "Proposal accepted" } else { "Proposal rejected" }
-                    monitor.sweep = true
-                } else {
-                    v.notice = "Review refused (check citations/author)"
-                }
-            }
-        } else if v.can_review && !v.unavailable && !v.rows.is_empty() && !v.inventory && !v.inbox_view && v.mode == 0 &&
-            (action == 21 || (action == 3 && y >= h-132 && y < h-100 && x >= left+31 && x < left+227)) {
-            let sel = book.results[v.rows[v.selected]]
-            if sel.status == "recorded" {
-                let rev_res: Option<RecordReceipt> = try publish_record(project,RecordAction { action:"reverse",actor:project.reviewer.clone(),target:sel.id.clone(),reason:"Reversed in Marrow Desktop" })
-                if rev_res.is_some() {
-                    v.notice = "Reversed (prior note restored)"
-                    monitor.sweep = true
-                } else {
-                    v.notice = "Undo refused (check citations/author)"
-                }
-            }
-        } else if action == 2 {
-            v.focus_file = ""
-            let raw = std.bytes.Bytes.zeroed(8192)
-            let n = Window.query(mut raw.slice_mut(0,8192))
-            v.filter = std.text.lower(std.text.from_utf8_slice(raw.view_range(0,n))?.trim())
-            if v.exploring { v.mode = 0 }
-            else if v.inventory && v.mode == 0 && !v.filter.is_empty() { v.mode = 2 }
-            changed = true
-        } else if action == 10 || (action == 3 && y >= 164 && y <= 206 && x >= 30 && x < 30+step*4) {
-            v.focus_file = ""
-            if v.exploring && v.mode == 0 {
-                workspace.pivot = if v.rows.is_empty() { "" } else { book.results[v.rows[v.selected]].id.clone() }
-                v.pivot = workspace.pivot.clone()
-            }
-            v.mode = if action == 10 { event[4] } else { (x-30)/step }
-            if v.inventory && (v.exploring || v.mode == 0) { Window.clear_search(); v.filter = "" }
-            changed = true
-        }
-        let recovering = v.unavailable
-        if changed { held = ""; held_offset = 0; held_page = 0 }
-        else if !recovering && !v.rows.is_empty() {
-            held = book.results[v.rows[v.selected]].id.clone()
-            held_offset = v.offset
-            held_page = v.reference
-        }
-        let previous = held.clone()
-        let offset = held_offset
-        if (changed && project.workspace.is_none()) || monitor.paused || !monitor.active { monitor.sweep = true }
-        if !automatic && monitor.active { let _ = has_updates(mut monitor) }
-        let fresh: Option<Answer> = try live_answer(project,mut workspace,v.mode,mut monitor)
-        v.unavailable = fresh.is_none()
-        if fresh is .Some(data) { book = data.clone() }
-        else {
-            // Losing the grant must hide the old view. Never fall back to a
-            // different journal or approve a changed manifest automatically.
-            monitor.partial = true
-            monitor.dirty = Set.new()
-            monitor.sweep = false
-            workspace.current = .None
-            workspace.rendered = .None
-            workspace.cache = CodeSession {}
-            v.pivot = ""
-            workspace.pivot = ""
-            workspace.stamp = ""
-            book = Answer { project:"Locked",revision:"Waiting for access",trust:"",results:[],omitted:[] }
-            v.pending = 0
-        }
-        v.watch = if monitor.paused { "Auto-check paused    /    Resume   Ctrl P" }
-            else if !monitor.active { "Manual checks    /    Retry   Ctrl R" }
-            else if monitor.partial { "Partial watch    /    Retrying   ·   Pause   Ctrl P" }
-            else if !project.workspace.is_none() { "Watching folders    /    Pause   Ctrl P" }
-            else { "Watching citations    /    Pause   Ctrl P" }
-        if project.records != "" {
-            let box_check: Option<Inbox> = try inbox(project,false)
-            v.inbox_count = if box_check is .Some(b) { b.items.len() } else { 0 }
-        }
-        if v.mode != 3 {
-            v.pending = 0
-            for row in book.results { if row.status == "review" { v.pending += 1 } }
-        }
-        find_notes(mut v,book)
-        if !changed && !v.rows.is_empty() {
-            for i in 0..v.rows.len() {
-                if book.results[v.rows[i]].id == previous {
-                    v.selected = i
-                    v.offset = offset
-                    if recovering { v.reference = held_page }
-                    break
-                }
-            }
-            if !recovering && action == 3 && x >= 30 && x < left-24 && y >= 220 && y < 220+page*68 {
-                v.selected = std.num.min(v.offset+(y-220)/68,v.rows.len()-1)
-            }
-            if action == 4 || action == 7 { v.selected -= std.num.min(v.selected,1u64) }
-            if action == 5 || action == 6 { v.selected = std.num.min(v.rows.len()-1,v.selected+1) }
-            if v.selected < v.offset { v.offset = v.selected }
-            if v.selected >= v.offset+page { v.offset = v.selected+1-page }
-            if !recovering && (action == 11 || (action == 3 && x >= w-224 && x < w-30 && y >= h-39 && y < h-9)) {
-                if previous == book.results[v.rows[v.selected]].id {
-                    let exact: Option<Answer> = if v.inventory {
-                        let item = book.results[v.rows[v.selected]].clone()
-                        .Some(Answer { project:book.project.clone(),revision:book.revision.clone(),
-                            results:[move item],omitted:[],trust:book.trust.clone() })
-                    } else { try ask_project(project,"evidence",previous) }
-                    v.notice = "Could not copy"
-                    if exact is .Some(verified) {
-                        if Window.copy(std.json.encode(verified)) == 1 { v.notice = "Evidence copied" }
-                    }
-                } else { v.notice = "Selection changed" }
-            } else if recheck {
-                v.notice = "Files rechecked"
-            }
-        }
-        if changed || v.rows.is_empty() || action == 1 { v.reference = 0 }
-        else {
-            let current = book.results[v.rows[v.selected]]
-            let step_size = ref_count(current,h)
-            let edge = note_edge(current)
-            let nav = action == 3 && y >= edge+10 && y < edge+44 && x >= w-220 && x < w-60
-            if previous != current.id || v.reference >= current.locators.len() { v.reference = 0 }
-            if action == 9 || (nav && x < w-140) { v.reference -= std.num.min(v.reference,step_size) }
-            if (action == 8 || (nav && x >= w-140)) && v.reference+step_size < current.locators.len() { v.reference += step_size }
-        }
-        if v.map_view && v.mode == 0 {
-            let rx = left + 1
-            let rwidth = w - left - 31
-            let bx = rx + rwidth - 246
-            if action == 23 || (action == 3 && y >= 129 && y < 159 && x >= bx+92 && x < bx+126) {
-                v.zoom = std.num.min(200i64,v.zoom + 15)
-            } else if action == 24 || (action == 3 && y >= 129 && y < 159 && x >= bx && x < bx+34) {
-                v.zoom = std.num.max(50i64,v.zoom - 15)
-            } else if action == 25 || (action == 3 && y >= 129 && y < 159 && x >= bx+132 && x < bx+224) {
-                v.zoom = 100; v.pan_x = 0; v.pan_y = 0
-            } else if action == 26 {
-                v.pan_x += 60
-            } else if action == 27 {
-                v.pan_x -= 60
-            } else if action == 28 && x > left + 14 && y > 175 && y < h - 160 {
-                let dx = x.to_i64() - event[4].to_i64()
-                let dy = y.to_i64() - event[5].to_i64()
-                v.pan_x += (dx * 100) / v.zoom
-                v.pan_y += (dy * 100) / v.zoom
-            } else if action == 3 && x > left + 14 && y > 175 && y < h - 160 {
-                if hit_test_map(workspace.arch_map,x.to_i64(),y.to_i64(),(rx+14).to_i64(),175,v.pan_x,v.pan_y,v.zoom) is .Some(ni) {
-                    let target_id = workspace.arch_map.nodes[ni].id
-                    for ri in 0..v.rows.len() {
-                        if book.results[v.rows[ri]].id == target_id {
-                            v.selected = ri
-                            if v.selected < v.offset { v.offset = v.selected }
-                            if v.selected >= v.offset+page { v.offset = v.selected+1-page }
-                            break
-                        }
-                    }
-                }
-            }
-        }
-        paint_notes(book,v,workspace.arch_map,workspace.dash,w,h,left,page)
-    }
+    ) {}
+    disconnect(mut state.monitor)
     true
 }
-

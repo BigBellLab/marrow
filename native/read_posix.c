@@ -267,3 +267,7 @@ int32_t mrw_append(uint64_t pin, uint64_t owner, uint64_t sequence,
     fsync(d->fd);
     return 1;
 }
+
+uint64_t mrw_subscribe(const uint8_t *path, size_t n) { (void)path; (void)n; return 0; }
+int32_t mrw_changed(uint64_t token) { (void)token; return 0; }
+void mrw_unsubscribe(uint64_t token) { (void)token; }

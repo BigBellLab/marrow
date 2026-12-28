@@ -35,24 +35,10 @@ pub extern service IndexDisk {
         limit: u64, reserve: u64, prepare_only: i32) -> i32 = "mrw_append"
 }
 
-pub extern service Window {
-    fn open(title: [u8], bg: u64, fg: u64) -> i32 = "mrw_open"
-    fn next(mut event: [u64]) -> i32 = "mrw_next"
-    fn tick(milliseconds: u64) -> i32 = "mrw_tick"
+pub extern service Watcher {
     fn subscribe(path: [u8]) -> u64 = "mrw_subscribe"
     fn changed(token: u64) -> i32 = "mrw_changed"
     fn unsubscribe(token: u64) = "mrw_unsubscribe"
-    fn query(mut result: [u8]) -> u64 = "mrw_query"
-    fn clear_search() = "mrw_clear_search"
-    fn rect(x: u64, y: u64, w: u64, h: u64, rgb: u64, radius: u64) = "mrw_rect"
-    fn stroke_rect(x: u64, y: u64, w: u64, h: u64, rgb: u64, radius: u64, width: u64) = "mrw_stroke_rect"
-    fn line(x1: i64, y1: i64, x2: i64, y2: i64, rgb: u64, width: u64) = "mrw_line"
-    fn clip(x: u64, y: u64, w: u64, h: u64) = "mrw_clip"
-    fn unclip() = "mrw_unclip"
-    fn text(x: u64, y: u64, w: u64, h: u64, rgb: u64, size: u64, style: u64, text: [u8]) = "mrw_text"
-    fn field(x: u64, y: u64, w: u64, h: u64) = "mrw_field"
-    fn present() = "mrw_present"
-    fn copy(text: [u8]) -> i32 = "mrw_copy"
 }
 
 priv fn identifier(s: str, size: u64) -> bool {

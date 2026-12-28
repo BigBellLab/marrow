@@ -4,8 +4,8 @@ Thank you for helping improve **Marrow**!
 
 ## Architecture Rules
 
-1. **BLOOD-first core:** Keep all indexing, structural parsing, ownership analysis, Context-Diet packing, coordination, memory rules, CLI, MCP, and UI layout logic in pure `.blood` modules under `namespace marrow`.
-2. **Narrow OS FFI (`mrw_*`):** Platform C files under `native/` exist strictly for audited OS SHA-256 (BCrypt / CommonCrypto / OpenSSL EVP), symlink-safe verified file reads (`CreateFileW` / `openat(O_NOFOLLOW)`), single-writer locks, bounded atomic append, and native window rendering. Never use unaudited language crypto/TLS for security boundaries.
+1. **BLOOD-first core & GPU UI:** Keep all indexing, structural parsing, ownership analysis, Context-Diet packing, coordination, memory rules, CLI, MCP, and GPU desktop UI (`pkg/ui` + `ui.app`) in pure `.blood` modules under `namespace marrow`.
+2. **Narrow OS FFI (`mrw_*`):** Platform C files under `native/` (`read_win.c` / `read_posix.c`) exist strictly for audited OS SHA-256 (BCrypt / CommonCrypto / OpenSSL EVP), symlink-safe verified file reads (`CreateFileW` / `openat(O_NOFOLLOW)`), single-writer locks, and bounded atomic append. Never use unaudited language crypto/TLS for security boundaries.
 3. **Read-only on user source trees:** Marrow never writes indexes, caches, or locks inside an indexed repository. All mutable state lives in `MARROW_HOME` (`%LOCALAPPDATA%\Marrow` on Windows, `~/.marrow` or `$XDG_DATA_HOME/marrow` on macOS/Linux).
 4. **Separate human review:** Agents may observe mechanical facts (`facts`, `sessions`, `record-test`) with zero friction, and submit decision drafts (`propose`), but human review (`accept` / `reject` / `reverse`) always requires a distinct reviewer.
 5. **Project-agnostic:** Never hardcode personal paths, workspace names, or single-project conventions into Marrow.

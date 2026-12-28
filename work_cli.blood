@@ -1,7 +1,7 @@
 namespace marrow
 
 priv fn work_command(a: Vec<str>) -> str
-    needs { Window, Folder, FileReader, IndexDisk, std.sys.Fs, std.sys.Stdio }
+    needs { Watcher, ui.WindowHost, Folder, FileReader, IndexDisk, std.sys.Fs, std.sys.Stdio }
     fails { Problem, std.json.Bad, std.Malformed, std.sys.IoError } {
     if a.len() < 6 { fail Problem.UnknownCommand }
     let size = std.num.parse_u64(a[4]) ?? 0
@@ -37,7 +37,7 @@ priv fn work_command(a: Vec<str>) -> str
         }
     }
     if n >= 8 && a[n-2] == "--start" {
-        if !one_of(a[n-1],["notes","files","code","inbox","map","dashboard","timeline"]) { fail Problem.BadHeader }
+        if !one_of(a[n-1],["notes","files","code","inbox","map","topology","dashboard","timeline"]) { fail Problem.BadHeader }
         project.start_view = a[n-1].clone()
         n -= 2
     }
@@ -169,7 +169,7 @@ priv fn work_command(a: Vec<str>) -> str
 }
 
 pub fn workspace_cli(a: Vec<str>) -> u8
-    needs { Window, Folder, FileReader, IndexDisk, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    needs { Watcher, ui.WindowHost, Folder, FileReader, IndexDisk, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     try {
         let reply = if a[0] == "connect" { work_command(connect_profile(a)?)? } else { work_command(a)? }
         if reply != "" { std.sys.Stdio.write_out("$reply\n")? }

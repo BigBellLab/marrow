@@ -24,23 +24,21 @@ priv struct Monitor {
     sweep: bool = true
 }
 
-priv fn disconnect(mut monitor: Monitor) needs { Window } {
+priv fn disconnect(mut monitor: Monitor) needs { Watcher } {
     for s in monitor.sources {
-        if s.token != 0 { Window.unsubscribe(s.token) }
+        if s.token != 0 { Watcher.unsubscribe(s.token) }
     }
     monitor.sources.clear()
     monitor.active = false
     monitor.partial = false
     monitor.ticks = 0
     monitor.sweep = true
-    let _ = Window.tick(0)
 }
 
-priv fn connect(mut monitor: Monitor, project: LocalProject, journal: Journal, graph: Timeline) needs { Window } {
+priv fn connect(mut monitor: Monitor, project: LocalProject, journal: Journal, graph: Timeline) needs { Watcher } {
     disconnect(mut monitor)
     if monitor.paused { return }
-    monitor.active = Window.tick(450) == 1
-    if !monitor.active { return }
+    monitor.active = true
     let seen: Set<str> = Set.new()
     let paths: Vec<str> = []
     if project.journal != "" { paths.push(project.journal.clone()) }
@@ -50,13 +48,13 @@ priv fn connect(mut monitor: Monitor, project: LocalProject, journal: Journal, g
         let folder = parent_scope(name)
         if seen.contains(folder) { continue }
         seen.insert(folder.clone())
-        let token = Window.subscribe("${project.root}/$name")
+        let token = Watcher.subscribe("${project.root}/$name")
         if token == 0 { monitor.partial = true }
         monitor.sources.push(Subscription { folder:folder.clone(), token:token })
     }
 }
 
-priv fn has_updates(mut monitor: Monitor) -> bool needs { Window } {
+priv fn has_updates(mut monitor: Monitor) -> bool needs { Watcher } {
     if monitor.paused || !monitor.active { return false }
     monitor.ticks += 1
     // Periodic reconciliation is also a chance to reattach moved parents.
@@ -66,7 +64,7 @@ priv fn has_updates(mut monitor: Monitor) -> bool needs { Window } {
     }
     for s in monitor.sources {
         if s.token == 0 { continue }
-        let state = Window.changed(s.token)
+        let state = Watcher.changed(s.token)
         if state != 0 { monitor.dirty.insert(s.folder.clone()) }
         if state < 0 { monitor.sweep = true }
     }
@@ -90,7 +88,7 @@ priv fn scan_evidence(root: str, graph: Timeline, mut files: Map<str,Fingerprint
     examined
 }
 
-priv fn observed_answer(project: LocalProject, mode: str, mut monitor: Monitor) -> Answer needs { FileReader, Window, Folder, std.sys.Fs } fails { Problem, std.Malformed, std.json.Bad } {
+priv fn observed_answer(project: LocalProject, mode: str, mut monitor: Monitor) -> Answer needs { FileReader, Watcher, Folder, std.sys.Fs } fails { Problem, std.Malformed, std.json.Bad } {
     let journal = read_grant(project)?
     let graph = timeline(journal)?
     if monitor.sweep { connect(mut monitor,project,journal,graph) }

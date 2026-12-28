@@ -145,7 +145,7 @@ pub fn readable(answer: Answer) -> str {
     text
 }
 
-pub fn project_cli() -> u8 needs { FileReader, Folder, IndexDisk, Window, std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+pub fn project_cli() -> u8 needs { FileReader, Folder, IndexDisk, Watcher, ui.WindowHost, std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     let a = std.os.args()
     if a.len() > 0 && a[0] == "orient" {
         if a.len() < 2 || a.len() > 4 || (a.len() > 2 && !code_mode(a[2])) {

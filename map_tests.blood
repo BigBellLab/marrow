@@ -16,13 +16,14 @@ test "architecture map builds capability nodes, directed call edges, hit-testing
     assert m.nodes.len() == 2 && m.edges.len() == 1
     let rec_node = if m.nodes[0].capability == "records" { m.nodes[0] } else { m.nodes[1] }
     assert rec_node.incoming == 1 && rec_node.tests == 1
-    // Hit test center of node 0 at 100% zoom
-    let hit = hit_test_map(m,100 + m.nodes[0].wx + 20,100 + m.nodes[0].wy + 20,100,100,0,0,100)
-    assert hit == .Some(0)
-    let miss = hit_test_map(m,0,0,100,100,0,0,100)
-    assert miss.is_none()
     let ans = map_to_answer(m)
     assert ans.results.len() == 2 && ans.results[0].topic == "Map"
     let tl = timeline_answer("Demo",tree,TreeDelta { project:"Demo",changes:[TreeChange { path:"src/rpc.ts",status:"edited",before:d1.clone(),after:d2.clone() }] },.None)
     assert tl.results.len() == 1 && tl.results[0].status == "edited"
+    // Verify topological tiering & focus neighborhood solver
+    let rpc_idx = if m.nodes[0].capability == "rpc" { 0u64 } else { 1u64 }
+    let rec_idx = 1u64 - rpc_idx
+    assert m.nodes[rpc_idx].tier == 3 && m.nodes[rec_idx].tier == 1
+    let fg = focus_neighbors(m,rec_idx)
+    assert fg.callers.len() == 1 && fg.callers[0].node_idx == rpc_idx && fg.callees.is_empty()
 }

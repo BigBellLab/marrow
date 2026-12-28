@@ -107,26 +107,26 @@ priv fn same_folders(old: Vec<str>, fresh: Vec<str>) -> bool {
 }
 
 priv fn attach_roots(s: Workspace, dirs: Vec<str>, project: LocalProject, mut monitor: Monitor)
-    needs { FileReader, Window, Folder, std.sys.Fs } fails { Problem, std.Malformed, std.json.Bad } {
+    needs { FileReader, Watcher, Folder, std.sys.Fs } fails { Problem, std.Malformed, std.json.Bad } {
     if !has_notes(project) {
         disconnect(mut monitor)
-        if !monitor.paused { monitor.active = Window.tick(450) == 1 }
+        if !monitor.paused { monitor.active = true }
     } else {
         let j = read_grant(project)?
         if j.entries.is_empty() {
             disconnect(mut monitor)
-            if !monitor.paused { monitor.active = Window.tick(450) == 1 }
+            if !monitor.paused { monitor.active = true }
         } else { connect(mut monitor,project,j,timeline(j)?) }
     }
     if !monitor.active { return }
     if project.records != "" {
-        let changes = Window.subscribe("${project.records}/signal")
+        let changes = Watcher.subscribe("${project.records}/signal")
         if changes == 0 { monitor.partial = true }
         monitor.sources.push(Subscription { folder:"",token:changes })
     }
     for dir in dirs {
         let prefix = if dir == "" { "" } else { "$dir/" }
-        let token = Window.subscribe("${s.source}/${prefix}signal")
+        let token = Watcher.subscribe("${s.source}/${prefix}signal")
         if token == 0 { monitor.partial = true }
         monitor.sources.push(Subscription { folder:prefix.clone(),token:token })
     }
@@ -135,7 +135,7 @@ priv fn attach_roots(s: Workspace, dirs: Vec<str>, project: LocalProject, mut mo
 // On a newly discovered folder, subscribe first and reconcile a second time.
 // Signals arriving during the reconciliation remain armed for the next tick.
 priv fn live_answer(project: LocalProject, mut state: WorkspaceView, mode: u64, mut monitor: Monitor) -> Answer
-    needs { FileReader, Window, Folder, IndexDisk, std.sys.Fs } fails { Problem, std.Malformed, std.json.Bad } {
+    needs { FileReader, Watcher, Folder, IndexDisk, std.sys.Fs } fails { Problem, std.Malformed, std.json.Bad } {
     let .Some(s) = project.workspace else { return observed_answer(project,tab_mode(mode),mut monitor)? }
     if has_notes(project) {
         let journal = read_grant(project)?
@@ -163,6 +163,13 @@ priv fn live_answer(project: LocalProject, mut state: WorkspaceView, mode: u64, 
         state.folders = move fresh
         monitor.sweep = false
         monitor.dirty = Set.new()
+    }
+    if state.dash.git_label == "no git repo" || state.dash.git_label == "" {
+        let gprobe = probe_git_state(s.source)
+        if gprobe.present {
+            let short = if gprobe.commit.len() >= 8 { "${gprobe.commit[0..8]}" } else { "unborn" }
+            state.dash.git_label = "${gprobe.branch}  ($short)"
+        }
     }
     if state.map_view {
         let .Some(read) = state.current else { fail Problem.Incomplete }

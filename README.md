@@ -1,8 +1,8 @@
 # Marrow
 
-**Local-first workspace intelligence, living architecture map, project memory, and multi-harness coordination — written natively in [BLOOD](https://blood-lang.org/).**
+**Local-first workspace intelligence, living GPU architecture map, project memory, and multi-harness coordination — built natively in [BLOOD](https://blood-lang.org/).**
 
-Zero cloud. Zero API keys. Zero Node.js or Python runtime. Never writes files inside your repository.
+Zero cloud. Zero API keys. Zero Electron, React, Node.js, or Python runtime. Never writes files inside your repository.
 
 ---
 
@@ -16,15 +16,18 @@ Marrow installs a single native binary, runs `marrow init` in place (read-only o
 
 ---
 
-## What Marrow Looks Like
+## Built Natively on BLOOD's GPU `pkg/ui` Stack
 
-*Real native Windows desktop UI rendered directly from BLOOD (`marrow view`), zero browser/Electron shell:*
+*Real hardware-accelerated desktop UI (`marrow view`) rendered directly through BLOOD's official `pkg/ui` + `ui.app` (Direct3D 12 on Windows, Metal on macOS, Vulkan/Wayland on Linux) with live GPU-animated `Drift.Slide` dependency pulses, rotating orbital reticles, and diagonal hatched benchmark bars:*
 
-| Interactive Architecture & Capability Map | Private Development Dashboard |
+### Focus Graph — Live Dependency Traversal (`marrow view map`)
+![Marrow Focus Graph](docs/screenshots/focus-map.png)
+
+| 4-Tier Architectural Topology (`marrow view topology`) | Workspace Telemetry & Hatched Benchmarks (`marrow view dashboard`) |
 |---|---|
-| ![Marrow Architecture Map](docs/screenshots/architecture-map.png) | ![Marrow Private Dashboard](docs/screenshots/dashboard.png) |
+| ![Marrow 4-Tier Topology](docs/screenshots/architecture-map.png) | ![Marrow Workspace Telemetry](docs/screenshots/dashboard.png) |
 
-| 1-Click Proposal Review Inbox | Where We Left Off & Citation Recall |
+| 1-Click Proposal Review Inbox (`marrow view inbox`) | Where We Left Off & Citation Recall (`marrow view notes`) |
 |---|---|
 | ![Marrow Review Inbox](docs/screenshots/review-inbox.png) | ![Marrow Where We Left Off](docs/screenshots/where-we-left-off.png) |
 
@@ -40,7 +43,7 @@ Marrow solves all five deterministically on your machine:
 2. **Canonical Ownership Guard** — Automatically maps canonical owners per capability across your repo. Before creating any new module, agents run `marrow owner-check <path>` and receive an immediate `duplicate-warning` pointing to the existing canonical owner instead of bolting on a duplicate.
 3. **Context-Diet Task Brief Packs** — Compiles minimal whole-file task packs (`marrow pack "<task>"`) using graph neighbors, linked tests, active decisions, and historical precision — paired with an explicit **Named Omission Manifest** and measured token-savings receipt (typically saving 75–97% of workspace bytes without mid-file truncation).
 4. **Lean Memory Split & Multi-Harness Coordination** — Separates **auto-captured mechanical facts** (Git branch/commit/worktree, file deltas, test runs, reopened stale citations — zero approval friction) from **human-reviewed decisions** (propose-only from agents, distinct-reviewer `accept` / `reject` / `reverse`, crash-safe metadata-only `receipt` lookups). Adds live **multi-harness check-in, advisory soft file leases (with automatic TTL expiry), overlap detection, and zero-copy-paste handoffs**.
-5. **Dual-Hero Native Desktop UI + Portable Transfer** — Pairs `"Where we left off"` + 1-click Review Inbox with a zoomable/pannable Architecture Map, Private Dev Dashboard, Timeline/Comparison view, keyboard-only navigation, accessible list parity, and SHA-256 verified selective `export` / `import`.
+5. **Native BLOOD GPU Desktop UI + Portable Transfer** — Built directly on BLOOD's official `pkg/ui` + `ui.app`: interactive **Focus Graph** (click any caller or dependency to fly through your architecture with animated GPU pulses), **4-Tier Topology Map** (Foundation -> Storage -> Intelligence -> Surfaces, with drag-pan and wheel-zoom), **Workspace Telemetry** with diagonal hatched metric bars, 1-click **Review Inbox**, keyboard-only navigation, accessible list parity, and SHA-256 verified selective `export` / `import`.
 
 ---
 
@@ -73,7 +76,7 @@ blood check
 blood lint
 blood test --engine vm
 
-# macOS / Linux (Linux requires OpenSSL dev headers: libssl-dev / openssl-devel)
+# macOS / Linux (Linux requires OpenSSL + X11/Wayland/Vulkan dev headers)
 blood build marrow.cli.main --release -o dist/marrow
 
 # Windows (ensure lld-link.exe is on PATH)
@@ -89,7 +92,7 @@ marrow init
 
 All Marrow state is stored strictly **outside** your repository under `MARROW_HOME` (`%LOCALAPPDATA%\Marrow` on Windows, `~/.marrow` or `$XDG_DATA_HOME/marrow` on macOS/Linux). Nothing is written into your Git tree.
 
-### 3. Use via CLI, MCP, or Desktop UI
+### 3. Use via CLI, MCP, or Native GPU Desktop UI
 
 ```sh
 # Orient immediately ("Where we left off" + Git + live sessions + handoffs + reviews)
@@ -111,11 +114,12 @@ marrow checkin codex-1 codex "Refactor router" "src/router.ts"
 marrow record-test passed 0 "npm test" "src/router.ts"
 marrow checkout codex-1 codex "Router refactor done; all tests green."
 
-# Open the native desktop UI (Windows)
-marrow view map
-marrow view dashboard
-marrow view inbox
-marrow view notes
+# Open the native BLOOD GPU desktop UI
+marrow view map         # Interactive Focus Graph (animated GPU dependency pulses)
+marrow view topology    # 4-Tier Whole-System Architectural Topology
+marrow view dashboard   # Workspace Telemetry & Diagonal Hatched Benchmarks
+marrow view inbox       # 1-Click Proposal Review Inbox
+marrow view notes       # Where We Left Off & Verified Citations
 ```
 
 ### 4. Wire into Claude Code, Codex, Antigravity, or Cursor (MCP)
@@ -158,11 +162,11 @@ Package {
 
 ## Platform Support (`v0.1.0`)
 
-| Platform | CLI & Code Graph | MCP Server | Crash-Safe Storage & OS SHA-256 | Native Desktop UI (`marrow view`) |
+| Platform | CLI & Code Graph | MCP Server | Crash-Safe Storage & OS SHA-256 | Native GPU Desktop UI (`marrow view`) |
 |---|---|---|---|---|
-| **Windows x64** | Full | Full | Win32 `CreateFileW` + `BCrypt` | Full (Win32 + DWM + High-DPI) |
-| **macOS arm64** | Full | Full | POSIX `openat(O_NOFOLLOW)` + `CommonCrypto` | Planned (headless CLI/MCP today) |
-| **Linux x86_64 / arm64** | Full | Full | POSIX `openat(O_NOFOLLOW)` + `OpenSSL EVP` | Planned (headless CLI/MCP today) |
+| **Windows x64** | Full | Full | Win32 `CreateFileW` + `BCrypt` | **BLOOD `pkg/ui` (Direct3D 12)** |
+| **macOS arm64** | Full | Full | POSIX `openat(O_NOFOLLOW)` + `CommonCrypto` | **BLOOD `pkg/ui` (Metal)** |
+| **Linux x86_64 / arm64** | Full | Full | POSIX `openat(O_NOFOLLOW)` + `OpenSSL EVP` | **BLOOD `pkg/ui` (Vulkan / Wayland / X11)** |
 
 ---
 

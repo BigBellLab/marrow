@@ -31,9 +31,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install OpenSSL headers (Linux)
+      - name: Install native Linux headers (OpenSSL + BLOOD pkg/ui)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libssl-dev clang
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev clang libwayland-dev libxkbcommon-dev libvulkan-dev libfontconfig1-dev libx11-dev libxi-dev libxcursor-dev libxrandr-dev
 
       - name: Install BLOOD toolchain (Unix)
         if: runner.os != 'Windows'
