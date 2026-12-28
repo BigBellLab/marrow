@@ -57,22 +57,22 @@ marrow init /path/to/repo --name my-app
 ```
 `marrow init` indexes the repository read-only in place, captures initial Git state, creates isolated stores outside the repo, pins a read-only `.marrow-profile`, registers the workspace in `<MARROW_HOME>/registry.json`, and prints the exact JSON receipt including ready-to-use MCP commands.
 
-### Step D — Connect Marrow via MCP (Optional, Recommended for Claude Code / Codex / Antigravity / Cursor)
+### Step D — Auto-Wire MCP, Automatic Lifecycle Hooks & Skill (1 Command)
 
-**Agent MCP (recommended — enables reading, soft file leases, mechanical test recording, and submitting proposals without self-approval):**
-```json
-{
-  "mcpServers": {
-    "marrow": {
-      "command": "marrow",
-      "args": ["mcp-agent", "claude", "--project", "/absolute/path/to/repo"]
-    }
-  }
-}
+Run a dry-run preview first, then `--apply` (automatically creates timestamped `.marrow-bak-*` backups and preserves all existing configs):
+```sh
+# Preview changes without writing
+marrow setup <claude|codex|cursor|antigravity|all>
+
+# Apply MCP + SessionStart / PreToolUse / PostToolUse hooks + SKILL.md
+marrow setup <claude|codex|cursor|antigravity|all> --apply
+# Add --strict to prompt for confirmation on duplicate-owner or sibling-lease warnings
+# Add --workspace to write project-local configs instead of global user configs
 ```
-Replace `"claude"` with your harness/actor ID (e.g., `"codex"`, `"antigravity"`, `"cursor"`).
+- **Codex CLI note:** After running `marrow setup codex --apply`, run `/hooks` once inside Codex to trust the newly registered hooks.
+- **Native zero-glue hooks:** All lifecycle hooks invoke `marrow hook <session-start|pre-write|post-edit> --client <harness>` directly (no bash/Python/Node scripts) and fail open cleanly on folders not initialized with `marrow init`.
 
-**Strict Read-Only MCP:**
+**Or configure MCP manually (strict read-only example):**
 ```json
 {
   "mcpServers": {
@@ -174,5 +174,7 @@ Run commands directly inside any initialized repository, or target another proje
 | Submit decision proposal | `marrow propose <actor>` (JSON stdin) | `marrow_propose_v1` |
 | Review / reverse (human) | `marrow accept\|reject\|reverse-preview\|reverse` | *(CLI / Desktop UI)* |
 | Portable export / verify / import | `marrow export [topics]` / `marrow import-check` / `marrow import` | *(CLI)* |
+| Auto-wire MCP, hooks & skill | `marrow setup <claude\|codex\|cursor\|antigravity\|all> [--apply]` | *(CLI one-time wiring)* |
+| Native agent lifecycle hooks | `marrow hook <session-start\|pre-write\|post-edit> --client <...>` | *(Hook lifecycle)* |
 | Open Native GPU Desktop UI | `marrow view [map\|galaxy\|topology\|notes\|inbox\|dashboard\|timeline\|code\|files]` | *(BLOOD `pkg/ui` GPU UI)* |
 | Zero-discovery pinned read | `marrow connect <profile> <sha256> [mode [q]]` | *(CLI)* |

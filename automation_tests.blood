@@ -1,0 +1,123 @@
+namespace marrow
+
+// Unit tests covering native agent hooks (`hooks.blood`) and non-destructive
+// 1-command harness auto-wiring (`setup.blood`) across Claude Code, Codex, Cursor & Antigravity.
+
+test "parse_hook_input extracts paths across claude, antigravity, cursor and fails open on garbage" {
+    let claude = parse_hook_input("{\"cwd\":\"/repo/app\",\"session_id\":\"s1\",\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"/repo/app/src/new_router.ts\"}}")
+    assert(claude.cwd == "/repo/app")
+    assert(claude.session_id == "s1")
+    assert(claude.tool_name == "Write")
+    assert(claude.file_path == "/repo/app/src/new_router.ts")
+
+    let agy = parse_hook_input("{\"conversationId\":\"c9\",\"workspacePaths\":[\"C:/proj/demo\"],\"toolCall\":{\"name\":\"write_file\",\"args\":{\"Path\":\"C:/proj/demo/src/auth_v2.ts\"}}}")
+    assert(agy.cwd == "C:/proj/demo")
+    assert(agy.session_id == "c9")
+    assert(agy.tool_name == "write_file")
+    assert(agy.file_path == "C:/proj/demo/src/auth_v2.ts")
+
+    let cursor = parse_hook_input("{\"workspace_roots\":[\"/ws/x\"],\"file_path\":\"src/lib.rs\"}")
+    assert(cursor.cwd == "/ws/x")
+    assert(cursor.file_path == "src/lib.rs")
+
+    let junk = parse_hook_input("not valid json at all")
+    assert(junk.cwd == "" && junk.file_path == "")
+}
+
+test "rel_path_under_root normalizes paths and blocks parent traversal" {
+    assert(rel_path_under_root("C:/work/repo", "C:\\work\\repo\\src\\router.ts") == .Some("src/router.ts"))
+    assert(rel_path_under_root("/work/repo", "./src/router.ts") == .Some("src/router.ts"))
+    assert(rel_path_under_root("C:/work/repo", "C:/other/secret.txt").is_none())
+    assert(rel_path_under_root("/work/repo", "../escape.txt").is_none())
+}
+
+test "hook wire formatters emit exact client schemas for all four harnesses" {
+    let ss_claude = format_session_start_hook("claude", "Marrow brief")
+    assert(ss_claude.contains("\"hookSpecificOutput\"") && ss_claude.contains("\"SessionStart\"") && ss_claude.contains("\"additionalContext\""))
+
+    let ss_agy = format_session_start_hook("antigravity", "Marrow brief")
+    assert(ss_agy.contains("\"injectSteps\"") && ss_agy.contains("\"systemMessage\"") && !ss_agy.contains("additionalContext"))
+
+    let ss_cur = format_session_start_hook("cursor", "Marrow brief")
+    assert(ss_cur.contains("\"additional_context\""))
+
+    // Pre-write default advisory vs --strict ask
+    let pw_adv = format_pre_write_hook("claude", false, "duplicate owner")
+    assert(pw_adv.contains("\"permissionDecision\":\"allow\"") && pw_adv.contains("duplicate owner"))
+    let pw_strict = format_pre_write_hook("claude", true, "duplicate owner")
+    assert(pw_strict.contains("\"permissionDecision\":\"ask\"") && pw_strict.contains("\"permissionDecisionReason\""))
+
+    let agy_clean = format_pre_write_hook("antigravity", false, "")
+    assert(agy_clean == "{\"decision\":\"allow\"}")
+    let agy_strict = format_pre_write_hook("antigravity", true, "lease held")
+    assert(agy_strict.contains("\"decision\":\"ask\"") && agy_strict.contains("lease held"))
+
+    // Post-edit NEVER overwrites tool results on Antigravity or Cursor
+    assert(format_post_edit_hook("antigravity", "stale note") == "{}")
+    assert(format_post_edit_hook("cursor", "stale note") == "{}")
+    assert(format_post_edit_hook("codex", "stale note").contains("\"PostToolUse\""))
+}
+
+test "merge_mcp_json preserves sibling servers, is idempotent, and rejects broken JSON" {
+    let existing = "{\n  \"theme\": \"dark\",\n  \"mcpServers\": {\n    \"postgres\": { \"command\": \"pg-mcp\", \"args\": [] }\n  }\n}\n"
+    let r1: Option<str> = try merge_mcp_json(existing, "marrow", "claude", .None)
+    let .Some(merged1) = r1 else { assert(false); return }
+    assert(merged1.contains("\"postgres\"") && merged1.contains("\"marrow\"") && merged1.contains("\"theme\""))
+    assert(merged1.contains("\"mcp-agent\"") && merged1.contains("\"claude\""))
+    let r2: Option<str> = try merge_mcp_json(merged1, "marrow", "claude", .None)
+    let .Some(merged2) = r2 else { assert(false); return }
+    assert(merged1 == merged2)
+
+    let bad: Option<str> = try merge_mcp_json("{ broken json", "marrow", "claude", .None)
+    assert(bad.is_none())
+
+    // Windows PowerShell UTF-8 BOM tolerance
+    let bom = std.text.from_utf8_slice([0xEFu8, 0xBBu8, 0xBFu8]) ?? ""
+    let bom_res: Option<str> = try merge_mcp_json("$bom{\"mcpServers\":{}}", "marrow", "claude", .None)
+    let .Some(bom_merged) = bom_res else { assert(false); return }
+    assert(bom_merged.contains("\"marrow\""))
+}
+
+test "merge_claude_hooks_json, cursor and antigravity preserve user hooks without duplication" {
+    let user_claude = "{\"permissions\":{\"allow\":[\"Read\"]},\"hooks\":{\"PostToolUse\":[{\"matcher\":\"Edit\",\"hooks\":[{\"type\":\"command\",\"command\":\"prettier --write\"}]}]}}"
+    let c1_opt: Option<str> = try merge_claude_hooks_json(user_claude, "marrow", "claude", true, .None)
+    let .Some(c1) = c1_opt else { assert(false); return }
+    assert(c1.contains("prettier --write") && c1.contains("\"permissions\""))
+    assert(c1.contains("marrow hook session-start --client claude"))
+    assert(c1.contains("marrow hook pre-write --client claude --strict"))
+    assert(c1.contains("marrow hook post-edit --client claude"))
+    let c2_opt: Option<str> = try merge_claude_hooks_json(c1, "marrow", "claude", true, .None)
+    let .Some(c2) = c2_opt else { assert(false); return }
+    assert(c1 == c2)
+
+    let user_cur = "{\"version\":1,\"hooks\":{\"beforeShellExecution\":[{\"command\":\"./guard.sh\"}]}}"
+    let cur1_opt: Option<str> = try merge_cursor_hooks_json(user_cur, "marrow", .None)
+    let .Some(cur1) = cur1_opt else { assert(false); return }
+    assert(cur1.contains("./guard.sh") && cur1.contains("\"sessionStart\"") && cur1.contains("\"afterFileEdit\""))
+    let cur2_opt: Option<str> = try merge_cursor_hooks_json(cur1, "marrow", .None)
+    let .Some(cur2) = cur2_opt else { assert(false); return }
+    assert(cur1 == cur2)
+
+    let user_agy = "{\"lint-checker\":{\"PostToolUse\":[{\"matcher\":\"run_command\",\"hooks\":[{\"type\":\"command\",\"command\":\"./lint.sh\"}]}]}}"
+    let agy1_opt: Option<str> = try merge_antigravity_hooks_json(user_agy, "marrow", false, .None)
+    let .Some(agy1) = agy1_opt else { assert(false); return }
+    assert(agy1.contains("\"lint-checker\"") && agy1.contains("\"marrow\"") && agy1.contains("write_file|edit_file"))
+    let agy2_opt: Option<str> = try merge_antigravity_hooks_json(agy1, "marrow", false, .None)
+    let .Some(agy2) = agy2_opt else { assert(false); return }
+    assert(agy1 == agy2)
+}
+
+test "merge_codex_toml preserves comments and other sections and updates marrow cleanly" {
+    let existing = "# Owner Codex config\nmodel = \"gpt-5\"\n\n[mcp_servers.other]\ncommand = \"other-mcp\"\nargs = [\"serve\"]\n\n[mcp_servers.marrow]\ncommand = \"old-marrow\"\nargs = [\"old\"]\n\n[features]\nfast = true\n"
+    let t1 = merge_codex_toml(existing, "marrow", .None)
+    assert(t1.contains("# Owner Codex config"))
+    assert(t1.contains("model = \"gpt-5\""))
+    assert(t1.contains("[mcp_servers.other]"))
+    assert(t1.contains("[features]"))
+    assert(t1.contains("fast = true"))
+    assert(!t1.contains("old-marrow"))
+    assert(t1.contains("command = \"marrow\""))
+    assert(t1.contains("args = [\"mcp-agent\", \"codex\"]"))
+    let t2 = merge_codex_toml(t1, "marrow", .None)
+    assert(t1 == t2)
+}

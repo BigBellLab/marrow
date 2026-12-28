@@ -12,7 +12,7 @@ Drop [`skills/marrow/SKILL.md`](skills/marrow/SKILL.md) into your agent (Claude 
 
 > **"Set up Marrow on this repo from `https://github.com/BigBellLab/marrow` using the MARROW skill."**
 
-Marrow installs a single native binary, runs `marrow init` in place (read-only on your repo), wires itself in over CLI or MCP (`stdio` JSON-RPC 2.0), and keeps every agent session synced on what the codebase owns, what changed, what broke, and what another agent is editing right now.
+Marrow installs a single native binary, runs `marrow init` in place (read-only on your repo), and wires **MCP + automatic lifecycle hooks (`SessionStart`, `PreToolUse`, `PostToolUse`) + `SKILL.md`** into Claude Code, Codex, Cursor, or Antigravity in one command (`marrow setup <harness> --apply`) — so every session auto-orients, catches duplicate bolt-on files and sibling soft-lease conflicts before writes, and auto-refreshes the index after every edit.
 
 ---
 
@@ -134,20 +134,27 @@ marrow view inbox       # 1-Click Proposal Review Inbox
 marrow view notes       # Where We Left Off & Verified Citations
 ```
 
-### 4. Wire into Claude Code, Codex, Antigravity, or Cursor (MCP)
+### 4. Auto-Wire Claude Code, Codex, Antigravity, or Cursor in 1 Command (MCP + Lifecycle Hooks + Skill)
 
-```json
-{
-  "mcpServers": {
-    "marrow": {
-      "command": "marrow",
-      "args": ["mcp-agent", "claude", "--project", "/absolute/path/to/your/project"]
-    }
-  }
-}
+```sh
+# Preview exact files to be created or non-destructively merged (dry-run by default)
+marrow setup all
+
+# Apply cleanly (creates timestamped .marrow-bak-* backups of any existing config first)
+marrow setup claude --apply       # or: codex | cursor | antigravity | all
+
+# Optional: escalate pre-write duplicate-owner / sibling-lease warnings to interactive confirmation
+marrow setup all --apply --strict
 ```
 
-Use `["mcp", "--project", "..."]` for strict read-only access, or `["mcp-agent", "<actor>", "--project", "..."]` to let the agent submit decision proposals (`marrow_propose_v1`), coordinate soft file leases (`marrow_session_v1`), and log mechanical test results (`marrow_observe_v1`) while enforcing separate human review for all approvals.
+What `marrow setup --apply` wires automatically (using Marrow's native compiled `marrow hook` command — zero bash/Python/Node glue scripts, fails open silently on non-Marrow folders):
+- **MCP server (`mcp-agent`):** non-destructively merges `marrow` into `~/.claude.json`, `~/.codex/config.toml`, `~/.cursor/mcp.json`, or `~/.gemini/config/mcp_config.json` while preserving all existing servers and settings.
+- **`SessionStart` hook (`marrow hook session-start`):** auto-injects a compact live workspace brief (Git state, active accepted decisions, stale citations, active sibling sessions, latest handoff) at the start of every session.
+- **`PreToolUse` hook (`marrow hook pre-write`):** before a new file is created or edited, automatically checks the **Canonical Ownership Guard** (flags duplicate bolt-on files pointing to the canonical owner) and **active sibling soft leases**.
+- **`PostToolUse` / `afterFileEdit` hook (`marrow hook post-edit`):** incrementally refreshes the live index and mechanical facts after every edit and flags newly-stale decision citations.
+- **`SKILL.md`:** installs the portable Marrow skill into the harness's skills directory.
+
+Add `--workspace` to write project-local configs instead of global user configs, or wire read-only MCP manually with `["mcp", "--project", "/path/to/repo"]`.
 
 ---
 

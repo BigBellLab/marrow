@@ -275,10 +275,17 @@ priv fn help_text() -> str {
 
 Quickstart:
   marrow init [path] [--name <id>]    Initialize & index a repository in place
+  marrow setup <claude|codex|cursor|antigravity|all> [--apply] [--workspace] [--strict]
+                                      Auto-wire MCP, lifecycle hooks & skill (dry-run by default)
   marrow brief                        Where we left off, live Git, sessions & reviews
   marrow view [map|galaxy|topology|notes|inbox|dashboard|timeline|code|files]
                                       Open the native BLOOD GPU desktop UI
   marrow list                         List initialized repositories
+
+Agent Lifecycle Hooks (Native, Zero Glue Scripts):
+  marrow hook session-start [--client <claude|codex|cursor|antigravity>]
+  marrow hook pre-write     [--client <...>] [--strict]
+  marrow hook post-edit     [--client <...>]
 
 Context & Architecture Intelligence:
   marrow pack "<task>"                Context-Diet minimal brief pack + Named Omissions
@@ -395,6 +402,45 @@ pub fn marrow_cli() -> u8
         return 0u8
     }
     let cmd = args[0]
+    if cmd == "hook" {
+        try {
+            let reply = run_hook_command(args, hint)?
+            std.sys.Stdio.write_out("$reply\n")?
+            return 0u8
+        } catch {
+            std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+            Problem.UnknownCommand => {
+                std.sys.Stdio.write_err_bytes("Usage: marrow hook <session-start|pre-write|post-edit> [--client claude|codex|cursor|antigravity] [--strict] [--project <path|id>]\n")?
+                return 2u8
+            },
+            _ => {
+                // Hooks always fail open cleanly with empty JSON rather than breaking an agent session
+                std.sys.Stdio.write_out("{}\n")?
+                return 0u8
+            },
+        }
+    }
+    if cmd == "setup" {
+        try {
+            let reply = run_setup_command(args, hint)?
+            std.sys.Stdio.write_out("$reply\n")?
+            return 0u8
+        } catch {
+            std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+            Problem.UnknownCommand => {
+                std.sys.Stdio.write_err_bytes("Usage: marrow setup <claude|codex|cursor|antigravity|all> [--apply] [--workspace] [--strict] [--bin <path>] [--home <dir>] [--project <path|id>]\n")?
+                return 2u8
+            },
+            Problem.BadHeader => {
+                std.sys.Stdio.write_err_bytes("Existing config file is not valid JSON. Fix it manually first so Marrow never overwrites corrupted settings.\n")?
+                return 4u8
+            },
+            _ => {
+                std.sys.Stdio.write_err_bytes("Setup failed. Verify directory permissions and flags.\n")?
+                return 1u8
+            },
+        }
+    }
     let short_cmds: Vec<str> = [
         "brief","refresh","view","mcp","mcp-agent","pack","owners","owner-check","rules",
         "symbols","calls","callers","references","trace","tests",
@@ -435,7 +481,7 @@ pub fn marrow_cli() -> u8
         if args.len() == 2 { start_view = args[1].clone() }
         else if args.len() == 1 { start_view = "map" }
         else {
-            std.sys.Stdio.write_err_bytes("Usage: marrow view [map|notes|inbox|dashboard|timeline|code|files]\n")?
+            std.sys.Stdio.write_err_bytes("Usage: marrow view [map|galaxy|topology|notes|inbox|dashboard|timeline|code|files]\n")?
             return 2u8
         }
     } else {
