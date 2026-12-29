@@ -175,7 +175,7 @@ marrow checkout codex-1 codex "Done; tests green."
 
 - **Audited OS crypto only** (`BCrypt`, `CommonCrypto`, `OpenSSL EVP`) — never unaudited pre-1.0 crypto.
 - **No symlink escapes or secret indexing** — skips `.env*`, `.ssh`, `*.pem`, `*.key`, credentials, and build caches automatically.
-- **Agents can propose decisions, never self-approve them** — human review stays separate, with crash-safe receipts and 1-click undo.
+- **Agents can propose decisions, never self-approve them** — you don't need the desktop app running; your agent tells you in chat whenever a proposal is waiting, and you can approve anytime via CLI (`marrow accept`) or 1-click in `marrow view inbox` (with crash-safe receipts and 1-click undo).
 - **Use as a BLOOD library too:** see [`examples/consumer/`](examples/consumer/).
 
 See [`SECURITY.md`](SECURITY.md) and [`CONTRIBUTING.md`](CONTRIBUTING.md) for details.

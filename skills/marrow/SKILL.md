@@ -139,7 +139,8 @@ Do **not** treat Marrow as a once-per-session note dump. Use it continuously whi
      }
      ```
    - **Never blindly retry a timed-out or interrupted write!** Call `marrow receipt <draft-id>` (`marrow_inbox_v1({ "mode": "receipt", "query": "<draft-id>" })`) first to distinguish "published without reply" from "absent".
-   - Review happens separately via human/reviewer `marrow accept`, `marrow reject`, `marrow reverse-preview`, `marrow reverse`, or 1-click inside `marrow view inbox` (Windows desktop UI).
+   - **Always notify the user when decisions are waiting:** Whenever `SessionStart` / `marrow brief` reports pending inbox items (`Inbox: N pending human review`) or right after you submit a proposal via `marrow propose`, briefly tell the user in chat (e.g., *"You have N pending decision(s) in your Marrow inbox — approve anytime with `marrow accept <id>` or `marrow view inbox`"*). Users do not need the desktop app running in the background.
+   - Review happens separately via human/reviewer `marrow accept`, `marrow reject`, `marrow reverse-preview`, `marrow reverse`, or 1-click inside `marrow view inbox`.
 
 8. **Check out with a zero-copy-paste handoff when finishing or switching harnesses:**
    - CLI: `marrow checkout <session-id> <harness> "<what changed, test result, next safe step>"`
