@@ -38,6 +38,7 @@ If `marrow` is not yet on `PATH`, check `~/.marrow/bin/marrow` (macOS/Linux) or 
 ```sh
 git clone https://github.com/BigBellLab/marrow.git
 cd marrow
+blood pkg fetch
 blood check
 blood test --engine vm
 # macOS / Linux (install OpenSSL dev headers on Linux: libssl-dev / openssl-devel)

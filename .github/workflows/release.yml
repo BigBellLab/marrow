@@ -53,11 +53,12 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           Invoke-WebRequest -UseBasicParsing https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1 -OutFile "$env:TEMP\blood-install.ps1"
-          & "$env:TEMP\blood-install.ps1"
+          & "$env:TEMP\blood-install.ps1" -Version $env:BLOOD_VERSION
           "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
-      - name: Verify checks & tests
+      - name: Fetch BLOOD packages and verify checks & tests
         run: |
+          blood pkg fetch --no-color
           blood check --no-color
           blood lint --no-color
           blood test --engine vm --no-color
