@@ -1,9 +1,24 @@
 name: CI
 
 on:
+  workflow_dispatch:
   push:
     branches: [main]
+    paths-ignore:
+      - "README.md"
+      - "CONTRIBUTING.md"
+      - "SECURITY.md"
+      - "LICENSE"
+      - "docs/**"
+      - "skills/**"
   pull_request:
+    paths-ignore:
+      - "README.md"
+      - "CONTRIBUTING.md"
+      - "SECURITY.md"
+      - "LICENSE"
+      - "docs/**"
+      - "skills/**"
 
 env:
   BLOOD_VERSION: "0.0.25"
