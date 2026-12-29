@@ -8,6 +8,7 @@
 
 [![CI](https://github.com/BigBellLab/marrow/actions/workflows/ci.yml/badge.svg)](https://github.com/BigBellLab/marrow/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/BigBellLab/marrow?color=ff2e4c&label=release)](https://github.com/BigBellLab/marrow/releases)
+[![BLOOD 94.6%](https://img.shields.io/badge/BLOOD-94.6%25-ff2e4c.svg)](https://blood-lang.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-2ec4b6.svg)](LICENSE)
 [![Size](https://img.shields.io/badge/binary-3.1%20MB-ffd166.svg)](#quickstart)
 [![Local Only](https://img.shields.io/badge/cloud-zero%20%7C%20100%25%20local-181a24.svg)](#why-marrow)
