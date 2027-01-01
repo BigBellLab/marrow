@@ -465,7 +465,11 @@ priv fn apply_msg(mut s: AppState, move msg: UiMsg)
             if s.v.map_mode == 2 {
                 s.v.zoom = std.num.clamp(s.v.zoom + dz, 65i64, 175i64)
             } else {
-                s.v.zoom = std.num.clamp(s.v.zoom + dz, 70i64, 480i64)
+                // Smooth proportional zoom step: crisp at 100%, effortless all the way to 1200%!
+                let mag = if dz < 0 { -dz } else { dz }
+                let step = std.num.max(mag, (mag * s.v.zoom) / 160i64)
+                let eff = if dz < 0 { -step } else { step }
+                s.v.zoom = std.num.clamp(s.v.zoom + eff, 70i64, 1200i64)
                 if s.v.zoom < 145 { s.v.selected_sym = .None }
             }
             clamp_pan(mut s.v)
@@ -664,7 +668,7 @@ priv fn draw_topbar(s: AppState, mut v: ui.View<UiMsg>) {
             v.row("brand", ui.Box { w: .Hug, h: .Fill, gap: 10.0, align: .Center }) { mut v =>
                 draw_marrow_emblem(mut v)
                 v.text("wm", "MARROW", wm_st)
-                draw_ink_stamp(mut v, "ver", "0.1.1", c_crimson(), c_void())
+                draw_ink_stamp(mut v, "ver", "0.1.2", c_crimson(), c_void())
             }
             // Primary BLOOD-editorial nav tabs
             v.row("nav", ui.Box { w: .Hug, h: .Fill, gap: 2.0, align: .Center }) { mut v =>
@@ -1683,12 +1687,24 @@ priv fn draw_galaxy_map(s: AppState, mut v: ui.View<UiMsg>) {
                     }
                 }
 
-                // Two-pass fair per-cluster single-line non-wrapping labels with exact AABB guard!
-                // Pass 0 gives every visible sphere its primary anchor/hub label; Pass 1 fills top
-                // symbols fairly across visible spheres up to zoom-scaled per-cluster quota.
+                // Two-pass fair per-cluster radial 4-way label placement with exact AABB guard!
+                // Left-side dots fan labels cleanly to their LEFT; right-side dots fan to their RIGHT;
+                // falls back to opposite side, above, or below so every dot gets a label as you zoom in!
                 let lbl_per_c = Vec.filled<u64>(m.nodes.len(), 0u64)
-                let max_per_c = if spotlight { 8u64 } else if s.v.zoom >= 320 { 6u64 } else if s.v.zoom >= 220 { 4u64 } else { 2u64 }
-                let max_total_lbls = if s.v.zoom >= 300 { 44u64 } else { 34u64 }
+                let max_per_c = if s.v.zoom >= 620 { 999u64 }
+                    else if s.v.zoom >= 440 { 20u64 }
+                    else if s.v.zoom >= 300 { 12u64 }
+                    else if spotlight { 10u64 }
+                    else if s.v.zoom >= 220 { 6u64 }
+                    else { 3u64 }
+                let max_total_lbls = if s.v.zoom >= 620 { 160u64 }
+                    else if s.v.zoom >= 420 { 96u64 }
+                    else if s.v.zoom >= 280 { 64u64 }
+                    else { 40u64 }
+                let max_lbl_chars = if s.v.zoom >= 680 { 52u64 }
+                    else if s.v.zoom >= 440 { 38u64 }
+                    else if s.v.zoom >= 240 { 28u64 }
+                    else { 22u64 }
                 let lbl_count = 0u64
                 let placed_sat: Set<u64> = Set.new()
                 for pass in 0u64..2u64 {
@@ -1704,42 +1720,55 @@ priv fn draw_galaxy_map(s: AppState, mut v: ui.View<UiMsg>) {
                         let deg = sat.incoming + sat.outgoing
                         let is_rel = sym_in.contains(si) || sym_out.contains(si)
                         let want = if spotlight {
-                            if pass == 0 { is_rel } else { is_rel || (ow == sel_idx && deg >= 2) }
+                            if pass == 0 { is_rel } else { is_rel || s.v.zoom >= 320 || (ow == sel_idx && deg >= 1) }
                         } else if pass == 0 {
                             sat.kind == "file" || deg >= 4
                         } else {
-                            sat.kind == "file" || deg >= 2 || (ow == sel_idx && deg >= 1) || s.v.zoom >= 300
+                            s.v.zoom >= 240 || sat.kind == "file" || deg >= 2 || (ow == sel_idx && deg >= 1)
                         }
                         if !want { continue }
                         let sx = ox + (sat.gx + px_f) * zf
                         let sy = oy + (sat.gy + py_f) * zf
-                        if sx < 14.0 || sy < 14.0 || sx > cw - 14.0 || sy > ch - 18.0 { continue }
-                        let r = std.f32.clamp(sat.sr * (0.62 + zf * 0.36), 2.2, 8.0)
-                        let disp = trunc_galaxy_label(sat.name, 22u64)
+                        if sx < 10.0 || sy < 12.0 || sx > cw - 10.0 || sy > ch - 14.0 { continue }
+                        let r = std.f32.clamp(sat.sr * (0.62 + zf * 0.36), 2.2, 8.5)
+                        let disp = trunc_galaxy_label(sat.name, max_lbl_chars)
                         let is_hi = if !spotlight { sat.kind == "file" || deg >= 6 } else { is_rel }
                         let lfont = if is_hi { f_hi } else if !spotlight { f_md } else { f_lo }
-                        let lw = std.f32.max(v.measure_text(disp, lfont), disp.len().to_f32() * 6.4) + 8.0
-                        // Flip label to LEFT of dot if right side would clip or squeeze-wrap against edge!
-                        let lx = sx + r + 5.0
-                        if lx + lw > cw - 10.0 {
-                            lx = sx - r - 5.0 - lw
-                        }
-                        if lx < 8.0 || lx + lw > cw - 8.0 { continue }
-                        let ly = sy - 7.0
-                        let x1 = lx - 4.0
-                        let y1 = ly - 3.0
-                        let x2 = lx + lw + 4.0
-                        let y2 = ly + 17.0
-                        let collides = for pi in 0..rx1.len() {
-                            if x1 < rx2[pi] && rx1[pi] < x2 && y1 < ry2[pi] && ry1[pi] < y2 { break true }
+                        let lw = std.f32.max(v.measure_text(disp, lfont), disp.len().to_f32() * 6.3) + 6.0
+                        // Prefer radial-outward side so left-half dots fan left into open obsidian space
+                        let left_half = ow < m.nodes.len() && sat.gx < m.nodes[ow].gx - 1.2
+                        let right_x = sx + r + 6.0
+                        let left_x = sx - r - 6.0 - lw
+                        let mid_x = std.f32.clamp(sx - lw * 0.5, 8.0, std.f32.max(8.0, cw - lw - 8.0))
+                        let cands_x: [f32; 4] = if left_half { [left_x, right_x, mid_x, mid_x] } else { [right_x, left_x, mid_x, mid_x] }
+                        let cands_y: [f32; 4] = [sy - 7.0, sy - 7.0, sy - r - 17.0, sy + r + 3.0]
+                        let picked_x = 0.0f32
+                        let picked_y = 0.0f32
+                        let found_slot = for slot in 0u64..4u64 {
+                            let lx = cands_x[slot]
+                            let ly = cands_y[slot]
+                            if lx < 6.0 || lx + lw > cw - 6.0 || ly < 6.0 || ly + 15.0 > ch - 6.0 { continue }
+                            let x1 = lx - 3.0
+                            let y1 = ly - 2.0
+                            let x2 = lx + lw + 3.0
+                            let y2 = ly + 15.0
+                            let collides = for pi in 0..rx1.len() {
+                                if x1 < rx2[pi] && rx1[pi] < x2 && y1 < ry2[pi] && ry1[pi] < y2 { break true }
+                            } else { false }
+                            if !collides {
+                                picked_x = lx
+                                picked_y = ly
+                                break true
+                            }
                         } else { false }
-                        if collides { continue }
-                        rx1.push(x1); ry1.push(y1); rx2.push(x2); ry2.push(y2)
+                        if !found_slot { continue }
+                        rx1.push(picked_x - 3.0); ry1.push(picked_y - 2.0)
+                        rx2.push(picked_x + lw + 3.0); ry2.push(picked_y + 15.0)
                         let _ = placed_sat.insert(si)
                         if ow < lbl_per_c.len() { lbl_per_c[ow] += 1 }
                         let lst = if !spotlight { if is_hi { sym_lbl_hi } else { sym_lbl_md } }
                             else if is_rel { sym_lbl_hi } else { sym_lbl_lo }
-                        v.col_at("slbl", si, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: lx, top: ly } }) { mut v =>
+                        v.col_at("slbl", si, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: picked_x, top: picked_y } }) { mut v =>
                             v.text("n", disp, lst)
                             v.on_click(UiMsg.SelectGalaxySym(si))
                         }

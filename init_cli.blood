@@ -43,7 +43,7 @@ pub struct InitResult {
 }
 
 pub fn marrow_version() -> str {
-    "marrow 0.1.1"
+    "marrow 0.1.2"
 }
 
 pub fn slugify_name(raw: str) -> str {
@@ -271,7 +271,7 @@ priv fn to_workspace_args(p: RegisteredProject, rest: Vec<str>, reviewer: str, s
 
 priv fn help_text() -> str {
     """
-    Marrow 0.1.1 — Local-first workspace intelligence, memory & multi-harness coordination
+    Marrow 0.1.2 — Local-first workspace intelligence, memory & multi-harness coordination
 
 Quickstart:
   marrow init [path] [--name <id>]    Initialize & index a repository in place

@@ -81,7 +81,7 @@ priv fn dispatch(mut client: Client, raw: str) -> Request fails { std.json.Bad }
         let .Some(caps) = p.get_view("capabilities") else { return reject(id,-32602,"Missing capabilities") }
         if !caps.is_object() || attribute(info,"name") == "" || attribute(info,"version") == "" { return reject(id,-32602,"Invalid client") }
         client.phase = 1
-        return Request { direct:success(id,"{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"Marrow\",\"version\":\"0.1.1\"}}") }
+        return Request { direct:success(id,"{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"Marrow\",\"version\":\"0.1.2\"}}") }
     }
     if client.phase != 2 { return reject(id,-32002,"Initialize first") }
     if method == "tools/list" {
