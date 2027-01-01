@@ -57,8 +57,10 @@ priv fn connect(mut monitor: Monitor, project: LocalProject, journal: Journal, g
 priv fn has_updates(mut monitor: Monitor) -> bool needs { Watcher } {
     if monitor.paused || !monitor.active { return false }
     monitor.ticks += 1
-    // Periodic reconciliation is also a chance to reattach moved parents.
-    if monitor.ticks >= 120 || (monitor.partial && monitor.ticks >= 8) {
+    // Gentle periodic safety-net reconciliation (OS watchers deliver immediate changes).
+    // Always reset `ticks` when scheduling a sweep so a large workspace never enters a tick storm.
+    if monitor.ticks >= 800 || (monitor.partial && monitor.ticks >= 80) {
+        monitor.ticks = 0
         monitor.sweep = true
         return true
     }
@@ -66,7 +68,7 @@ priv fn has_updates(mut monitor: Monitor) -> bool needs { Watcher } {
         if s.token == 0 { continue }
         let state = Watcher.changed(s.token)
         if state != 0 { monitor.dirty.insert(s.folder.clone()) }
-        if state < 0 { monitor.sweep = true }
+        if state < 0 { monitor.ticks = 0; monitor.sweep = true }
     }
     monitor.sweep || monitor.dirty.len() > 0
 }

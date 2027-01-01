@@ -306,31 +306,68 @@ priv fn compute_galaxy_layout(mut nodes: Vec<MapNode>, edges: Vec<MapEdge>) {
         if ax > max_x { max_x = ax }
         if ay > max_y { max_y = ay }
     }
-    let fit = std.f32.min(345.0 / max_x, 202.0 / max_y)
+    let fit = std.f32.min(410.0 / max_x, 245.0 / max_y)
     for i in 0..n {
         nodes[i].gx *= fit
         nodes[i].gy *= fit
     }
-    // Hard minimum-separation relaxation pass: guarantees zero collision when clusters shatter!
-    let min_sep = 72.0f32
-    for _pass in 0u64..32u64 {
+    // Radius-aware minimum-separation relaxation pass: guarantees generous obsidian breathing room
+    // between every pair of shattered spheres so rims and labels never collide!
+    for _pass in 0u64..64u64 {
+        let moved = false
         for i in 0..n {
             for j in (i + 1)..n {
                 let dx = nodes[i].gx - nodes[j].gx
                 let dy = nodes[i].gy - nodes[j].gy
                 let dist = std.f32.sqrt(dx * dx + dy * dy + 0.01)
+                let min_sep = nodes[i].sphere_r + nodes[j].sphere_r + 34.0
                 if dist < min_sep {
-                    let push = (min_sep - dist) * 0.52
+                    let push = (min_sep - dist) * 0.54
                     let ux = if dist > 0.1 { dx / dist } else { 1.0 }
                     let uy = if dist > 0.1 { dy / dist } else { 0.0 }
-                    nodes[i].gx = std.f32.clamp(nodes[i].gx + ux * push, -384.0, 384.0)
-                    nodes[i].gy = std.f32.clamp(nodes[i].gy + uy * push, -222.0, 222.0)
-                    nodes[j].gx = std.f32.clamp(nodes[j].gx - ux * push, -384.0, 384.0)
-                    nodes[j].gy = std.f32.clamp(nodes[j].gy - uy * push, -222.0, 222.0)
+                    nodes[i].gx = std.f32.clamp(nodes[i].gx + ux * push, -465.0, 465.0)
+                    nodes[i].gy = std.f32.clamp(nodes[i].gy + uy * push, -285.0, 285.0)
+                    nodes[j].gx = std.f32.clamp(nodes[j].gx - ux * push, -465.0, 465.0)
+                    nodes[j].gy = std.f32.clamp(nodes[j].gy - uy * push, -285.0, 285.0)
+                    moved = true
                 }
             }
         }
+        if !moved { break }
     }
+}
+
+// Disambiguate peer file names inside the same cluster (e.g. `frontend/documentUpdate.js` vs
+// `static/documentUpdate.js`) when mirrored source & built copies share an identical basename.
+priv fn unique_cluster_file_label(path: str, peers: Vec<str>) -> str {
+    let base = file_title(path)
+    let conflict = for other in peers {
+        if other != path && file_title(other) == base { break true }
+    } else { false }
+    if !conflict { return base }
+    let segs = path.split("/")
+    if segs.len() < 2 { return base }
+    let top = segs[0]
+    let top_unique = for other in peers {
+        if other == path || file_title(other) != base { continue }
+        let osegs = other.split("/")
+        if !osegs.is_empty() && osegs[0] == top { break false }
+    } else { true }
+    if top_unique { return "$top/$base" }
+    let parent = segs[segs.len() - 2]
+    let cand = if parent == top { "$top/$base" } else { "$top/$parent/$base" }
+    let cand_unique = for other in peers {
+        if other == path || file_title(other) != base { continue }
+        let osegs = other.split("/")
+        if osegs.len() >= 2 {
+            let otop = osegs[0]
+            let opar = osegs[osegs.len() - 2]
+            let ocand = if opar == otop { "$otop/$base" } else { "$otop/$opar/$base" }
+            if ocand == cand { break false }
+        }
+    } else { true }
+    if cand_unique { return cand }
+    path.clone()
 }
 
 pub fn build_arch_map(project: str, tree: Tree, graph: CodeGraph) -> ArchMap {
@@ -450,13 +487,9 @@ pub fn build_arch_map(project: str, tree: Tree, graph: CodeGraph) -> ArchMap {
         }
     }
 
-    // 1. Compute well-spaced macro single-dot Galaxy positions (hard min separation = 72u)
-    compute_galaxy_layout(mut nodes, edges)
-
-    // 2. Build tight, self-contained shattered spherical clusters (Files + Symbols + Tests)
-    // Each cluster occupies strictly <= 23.5 world units (< 33% of min center spacing) so
-    // shattered clusters NEVER bleed into confetti soup — crisp sculptural balls separated
-    // by dark obsidian space and delicate inter-cluster call bridges!
+    // 1. Collect per-cluster files & deduplicated top symbols BEFORE computing sphere layout so
+    // EVERY cluster gets a fair proportional budget (zero empty spheres!) and relaxation knows
+    // every sphere's true radius.
     let cap_spots: Vec<Vec<u64>> = []
     let cap_files: Vec<Vec<str>> = []
     for _ in 0..nodes.len() {
@@ -482,75 +515,112 @@ pub fn build_arch_map(project: str, tree: Tree, graph: CodeGraph) -> ArchMap {
         let has_file = for f in cap_files[ci] {
             if f == sp.file { break true }
         } else { false }
-        if !has_file && cap_files[ci].len() < 8 {
+        if !has_file && cap_files[ci].len() < 5 {
             cap_files[ci].push(sp.file.clone())
         }
     }
 
+    // Fair proportional symbol budget across ALL clusters (prevents starving later clusters!)
+    let n_clusters = std.num.max(1u64, nodes.len())
+    let max_sym_per_cluster = std.num.clamp(920u64 / n_clusters, 14u64, 26u64)
+
+    let cap_picked: Vec<Vec<u64>> = []
+    let spot_alias: Map<u64,u64> = Map.new()
+    for ci in 0..nodes.len() {
+        let raw_spots = cap_spots[ci]
+        let canon_file = nodes[ci].path
+        let picked: Vec<u64> = []
+        let used: Set<u64> = Set.new()
+        let label_to_spot: Map<str,u64> = Map.new()
+        let max_scan = raw_spots.len()
+        for _ in 0..max_scan {
+            if picked.len() >= max_sym_per_cluster { break }
+            let best_k = 0u64
+            let best_score = 0u64
+            let have = false
+            for k in 0..raw_spots.len() {
+                if used.contains(k) { continue }
+                let sp = graph.spots[raw_spots[k]]
+                let deg = sp.incoming.len() + sp.outgoing.len()
+                let canon_bonus = if sp.file == canon_file { 1u64 } else { 0u64 }
+                let sc = deg * 2 + canon_bonus
+                if !have || sc > best_score { best_k = k; best_score = sc; have = true }
+            }
+            if !have { break }
+            used.insert(best_k)
+            let sp_i = raw_spots[best_k]
+            let lbl = graph.spots[sp_i].label
+            if label_to_spot.lookup(lbl) is .Some(kept_sp) {
+                // Mirror copy or repeated event listener with identical name -> alias edges to kept hub!
+                spot_alias.insert(sp_i, kept_sp)
+                continue
+            }
+            label_to_spot.insert(lbl.clone(), sp_i)
+            picked.push(sp_i)
+        }
+        // Also alias any remaining unselected spots whose label matches a picked hub
+        for sp_i in raw_spots {
+            if spot_alias.contains(sp_i) { continue }
+            let lbl = graph.spots[sp_i].label
+            if label_to_spot.lookup(lbl) is .Some(kept_sp) {
+                if kept_sp != sp_i { spot_alias.insert(sp_i, kept_sp) }
+            }
+        }
+        let total_items = cap_files[ci].len() + picked.len()
+        let sp_r = std.f32.clamp(9.0 + std.f32.sqrt(total_items.to_f32()) * 2.15, 10.5, 20.5)
+        nodes[ci].sphere_r = sp_r
+        cap_picked.push(move picked)
+    }
+
+    // 2. Compute well-spaced macro & shattered Galaxy positions using each cluster's real sphere_r
+    compute_galaxy_layout(mut nodes, edges)
+
+    // 3. Place file anchors at the inner core and unique symbol satellites smoothly across every sphere
     let satellites: Vec<GalaxySatellite> = []
     let spot_to_sat: Map<u64,u64> = Map.new()
     let file_to_sat: Map<str,u64> = Map.new()
     let golden = 2.3999632f32
 
     for ci in 0..nodes.len() {
-        if satellites.len() >= 960 { break }
-        // Sort spots within this cluster by descending connectivity so top hubs lead cleanly
-        let raw_spots = cap_spots[ci]
-        let picked_spots: Vec<u64> = []
-        let used: Set<u64> = Set.new()
-        let max_sp = std.num.min(34u64, raw_spots.len())
-        for _ in 0..max_sp {
-            let best_k = 0u64
-            let best_deg = 0u64
-            let have = false
-            for k in 0..raw_spots.len() {
-                if used.contains(k) { continue }
-                let sp = graph.spots[raw_spots[k]]
-                let deg = sp.incoming.len() + sp.outgoing.len()
-                if !have || deg > best_deg { best_k = k; best_deg = deg; have = true }
-            }
-            if !have { break }
-            used.insert(best_k)
-            picked_spots.push(raw_spots[best_k])
-        }
-
         let files_here = cap_files[ci]
+        let picked_spots = cap_picked[ci]
         let total_items = files_here.len() + picked_spots.len()
         if total_items == 0 { continue }
-        let sp_r = std.f32.clamp(10.5 + std.f32.sqrt(total_items.to_f32()) * 2.1, 11.5, 23.5)
-        nodes[ci].sphere_r = sp_r
+        let sp_r = nodes[ci].sphere_r
+        let n_files = files_here.len()
 
-        let k = 0u64
-        // Add real File nodes first (structural anchors inside the cluster sphere, just like Graphify!)
-        for fpath in files_here {
-            if satellites.len() >= 960 { break }
-            let r_frac = std.f32.sqrt((k.to_f32() + 0.45) / total_items.to_f32())
-            let jitter = 0.88 + (((k * 29 + ci * 17) % 20).to_f32() * 0.008)
-            let rad = std.f32.min(sp_r, r_frac * sp_r * jitter)
-            let theta = k.to_f32() * golden + ci.to_f32() * 1.13
+        // File anchors sit neatly in the inner core (r <= 0.42 * sp_r)
+        for fi in 0..n_files {
+            let fpath = files_here[fi]
+            let rad = if n_files <= 1 { 0.0f32 } else {
+                std.f32.min(sp_r * 0.42, (0.20 + (fi.to_f32() / n_files.to_f32()) * 0.22) * sp_r)
+            }
+            let theta = fi.to_f32() * golden + ci.to_f32() * 1.13
             let sx = nodes[ci].gx + std.f32.cos(theta) * rad
             let sy = nodes[ci].gy + std.f32.sin(theta) * rad
             let sat_idx = satellites.len()
             let fk = "$ci|$fpath"
             file_to_sat.insert(move fk, sat_idx)
+            let f_lbl = unique_cluster_file_label(fpath, files_here)
             satellites.push(GalaxySatellite {
-                owner:ci,name:file_title(fpath),file:fpath.clone(),line:1,kind:"file",
-                incoming:0,outgoing:0,gx:sx,gy:sy,sr:3.3,is_test:is_test_path(fpath)
+                owner:ci,name:move f_lbl,file:fpath.clone(),line:1,kind:"file",
+                incoming:0,outgoing:0,gx:sx,gy:sy,sr:3.2,is_test:is_test_path(fpath)
             })
-            k += 1
         }
-        // Add real Function / Type / Test symbol nodes evenly across the tight sphere
-        for sp_i in picked_spots {
-            if satellites.len() >= 960 { break }
+        // Symbol nodes orbit cleanly from inner ring out to 0.90 * sp_r (never bleeding outside rim!)
+        let n_syms = picked_spots.len()
+        for si_local in 0..n_syms {
+            let sp_i = picked_spots[si_local]
             let sp = graph.spots[sp_i]
-            let r_frac = std.f32.sqrt((k.to_f32() + 0.55) / total_items.to_f32())
-            let jitter = 0.86 + (((k * 37 + ci * 13) % 24).to_f32() * 0.009)
-            let rad = std.f32.min(sp_r, r_frac * sp_r * jitter)
-            let theta = k.to_f32() * golden + ci.to_f32() * 1.13
+            let frac = (si_local.to_f32() + 0.55) / std.f32.max(1.0, n_syms.to_f32())
+            let r_norm = 0.34 + std.f32.sqrt(frac) * 0.56
+            let jitter = 0.92 + (((si_local * 37 + ci * 13) % 16).to_f32() * 0.008)
+            let rad = std.f32.min(sp_r * 0.90, r_norm * sp_r * jitter)
+            let theta = (si_local + n_files).to_f32() * golden + ci.to_f32() * 1.13
             let sx = nodes[ci].gx + std.f32.cos(theta) * rad
             let sy = nodes[ci].gy + std.f32.sin(theta) * rad
             let deg = sp.incoming.len() + sp.outgoing.len()
-            let sr = std.f32.clamp(1.65 + std.f32.sqrt(deg.to_f32()) * 0.54, 1.75, 4.4)
+            let sr = std.f32.clamp(1.65 + std.f32.sqrt(deg.to_f32()) * 0.50, 1.75, 4.1)
             let sat_idx = satellites.len()
             spot_to_sat.insert(sp_i, sat_idx)
             satellites.push(GalaxySatellite {
@@ -558,7 +628,6 @@ pub fn build_arch_map(project: str, tree: Tree, graph: CodeGraph) -> ArchMap {
                 incoming:sp.incoming.len(),outgoing:sp.outgoing.len(),gx:sx,gy:sy,sr:sr,
                 is_test:sp.kind == "test" || is_test_path(sp.file)
             })
-            k += 1
         }
     }
 
@@ -569,7 +638,12 @@ pub fn build_arch_map(project: str, tree: Tree, graph: CodeGraph) -> ArchMap {
         let sat = satellites[sat_i]
         if sat.kind == "file" { continue }
         let fk = "${sat.owner}|${sat.file}"
-        if file_to_sat.lookup(fk) is .Some(f_sat) {
+        let f_opt = file_to_sat.lookup(fk)
+        // If symbol belongs to a peer file past the 5-file cap, link it to the cluster's canonical file hub
+        if f_opt.is_none() {
+            f_opt = file_to_sat.lookup("${sat.owner}|${nodes[sat.owner].path}")
+        }
+        if f_opt is .Some(f_sat) {
             if f_sat != sat_i {
                 let key = "$f_sat->$sat_i"
                 if seen_se.insert(key) {
@@ -581,9 +655,11 @@ pub fn build_arch_map(project: str, tree: Tree, graph: CodeGraph) -> ArchMap {
         }
     }
     for sp_i in 0..graph.spots.len() {
-        let .Some(from_sat) = spot_to_sat.lookup(sp_i) else { continue }
+        let eff_from = spot_alias.lookup(sp_i) ?? sp_i
+        let .Some(from_sat) = spot_to_sat.lookup(eff_from) else { continue }
         for e in graph.spots[sp_i].outgoing {
-            let .Some(to_sat) = spot_to_sat.lookup(e.to) else { continue }
+            let eff_to = spot_alias.lookup(e.to) ?? e.to
+            let .Some(to_sat) = spot_to_sat.lookup(eff_to) else { continue }
             if from_sat == to_sat { continue }
             let key = "$from_sat->$to_sat"
             if seen_se.insert(key) {

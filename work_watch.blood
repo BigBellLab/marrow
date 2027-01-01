@@ -14,6 +14,53 @@ priv struct WorkspaceView {
     shown: str = ""
     arch_map: ArchMap = ArchMap { project:"" }
     dash: DashboardStats = DashboardStats { project:"",revision:"" }
+    graph_stamp: str = ""
+    graph_cache: Option<CodeGraph> = .None
+    map_stamp: str = ""
+    map_answer: Option<Answer> = .None
+    dash_stamp: str = ""
+    timeline_stamp: str = ""
+    timeline_cache: Option<Answer> = .None
+    symbols_stamp: str = ""
+    symbols_cache: Option<Answer> = .None
+    files_stamp: str = ""
+    files_mode_key: u64 = 99u64
+    files_cache: Option<Answer> = .None
+    git_checked: bool = false
+}
+
+priv fn invalidate_view_caches(mut state: WorkspaceView) {
+    state.rendered = .None
+    state.shown = ""
+    state.graph_stamp = ""
+    state.graph_cache = .None
+    state.map_stamp = ""
+    state.map_answer = .None
+    state.dash_stamp = ""
+    state.timeline_stamp = ""
+    state.timeline_cache = .None
+    state.symbols_stamp = ""
+    state.symbols_cache = .None
+    state.files_stamp = ""
+    state.files_mode_key = 99u64
+    state.files_cache = .None
+    state.git_checked = false
+}
+
+priv fn invalidate_note_caches(mut state: WorkspaceView) {
+    state.dash_stamp = ""
+    state.timeline_stamp = ""
+    state.timeline_cache = .None
+    state.files_stamp = ""
+    state.files_cache = .None
+}
+
+priv fn ensure_code_graph(s: Workspace, read: Observed, mut state: WorkspaceView)
+    needs { FileReader } fails { Problem } {
+    if state.graph_stamp == state.stamp && state.graph_cache.is_some() { return }
+    let g = linked_code(s.source, read.index, mut state.cache)?
+    state.graph_stamp = state.stamp.clone()
+    state.graph_cache = .Some(move g)
 }
 
 priv fn collect_dashboard(project: LocalProject, s: Workspace, read: Observed, g: CodeGraph, m: ArchMap) -> DashboardStats
@@ -102,8 +149,28 @@ priv fn files_mode(index: u64) -> str {
 
 priv fn same_folders(old: Vec<str>, fresh: Vec<str>) -> bool {
     if old.len() != fresh.len() { return false }
-    for i in 0..old.len() { if old[i] != fresh[i] { return false } }
+    let seen: Set<str> = Set.new()
+    for d in old { let _ = seen.insert(d.clone()) }
+    for d in fresh { if !seen.contains(d) { return false } }
     true
+}
+
+priv fn folders_from_tree(tree: Tree) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = [""]
+    let _ = seen.insert("")
+    for item in tree.paths {
+        let p = item.path
+        let slash = 0u64
+        while slash < p.len() {
+            if p.byte(slash) == '/' {
+                let dir = "${p[0..slash]}"
+                if seen.insert(dir.clone()) { out.push(move dir) }
+            }
+            slash += 1
+        }
+    }
+    out
 }
 
 priv fn attach_roots(s: Workspace, dirs: Vec<str>, project: LocalProject, mut monitor: Monitor)
@@ -132,8 +199,9 @@ priv fn attach_roots(s: Workspace, dirs: Vec<str>, project: LocalProject, mut mo
     }
 }
 
-// On a newly discovered folder, subscribe first and reconcile a second time.
-// Signals arriving during the reconciliation remain armed for the next tick.
+// On cold start, arm watchers on the last saved folder set BEFORE scanning so a single
+// scan suffices whenever no new directories appeared; if a newly discovered folder appears,
+// subscribe first and reconcile a second time so signals during reconciliation remain armed.
 priv fn live_answer(project: LocalProject, mut state: WorkspaceView, mode: u64, mut monitor: Monitor) -> Answer
     needs { FileReader, Watcher, Folder, IndexDisk, std.sys.Fs } fails { Problem, std.Malformed, std.json.Bad } {
     let .Some(s) = project.workspace else { return observed_answer(project,tab_mode(mode),mut monitor)? }
@@ -142,10 +210,21 @@ priv fn live_answer(project: LocalProject, mut state: WorkspaceView, mode: u64, 
         if journal.project != s.project { fail Problem.InvalidLink }
     }
     if monitor.sweep || monitor.dirty.len() > 0 || state.current.is_none() {
+        let pre_attached = false
+        let pre_dirs: Vec<str> = []
+        if state.current.is_none() && !monitor.paused {
+            let saved_opt: Option<Observed> = try latest_index(s)
+            if saved_opt is .Some(saved) {
+                pre_dirs = folders_from_tree(saved.index.tree)
+                attach_roots(s, pre_dirs, project, mut monitor)?
+                pre_attached = monitor.active
+            }
+        }
         let fresh: Vec<str> = []
         let prior = if monitor.sweep { "" } else { state.stamp.clone() }
         let data = update_index(s,false,monitor.dirty,prior,mut fresh)?
-        if monitor.sweep || !same_folders(state.folders,fresh) {
+        let folders_changed = if pre_attached { !same_folders(pre_dirs, fresh) } else { monitor.sweep || !same_folders(state.folders, fresh) }
+        if folders_changed {
             attach_roots(s,fresh,project,mut monitor)?
             if monitor.active {
                 let new_folders: Vec<str> = []
@@ -157,14 +236,16 @@ priv fn live_answer(project: LocalProject, mut state: WorkspaceView, mode: u64, 
         for item in data.index.tree.paths {
             if uncertain_state(item.state) { monitor.partial = true; break }
         }
-        if data.index.head != state.stamp || monitor.sweep { state.rendered = .None }
+        if data.index.head != state.stamp || monitor.sweep { invalidate_view_caches(mut state) }
         state.stamp = data.index.head.clone()
         state.current = .Some(move data)
         state.folders = move fresh
         monitor.sweep = false
+        monitor.ticks = 0
         monitor.dirty = Set.new()
     }
-    if state.dash.git_label == "no git repo" || state.dash.git_label == "" {
+    if !state.git_checked && (state.dash.git_label == "no git repo" || state.dash.git_label == "") {
+        state.git_checked = true
         let gprobe = probe_git_state(s.source)
         if gprobe.present {
             let short = if gprobe.commit.len() >= 8 { "${gprobe.commit[0..8]}" } else { "unborn" }
@@ -173,15 +254,35 @@ priv fn live_answer(project: LocalProject, mut state: WorkspaceView, mode: u64, 
     }
     if state.map_view {
         let .Some(read) = state.current else { fail Problem.Incomplete }
-        let g = linked_code(s.source,read.index,mut state.cache)?
-        let m = build_arch_map(s.project,read.index.tree,g)
-        state.arch_map = m.clone()
-        state.dash = collect_dashboard(project,s,read,g,m)
-        if mode == 2 {
-            let j_opt: Option<Journal> = if has_notes(project) { try read_grant(project) } else { .None }
-            return timeline_answer(s.project,read.index.tree,read.index.delta,j_opt)
+        if state.map_stamp != state.stamp || state.arch_map.nodes.is_empty() || state.map_answer.is_none() {
+            ensure_code_graph(s, read, mut state)?
+            if state.graph_cache is .Some(g) {
+                let m = build_arch_map(s.project, read.index.tree, g)
+                state.arch_map = m.clone()
+                state.map_answer = .Some(map_to_answer(m))
+                state.map_stamp = state.stamp.clone()
+                state.dash = collect_dashboard(project, s, read, g, m)
+                state.dash_stamp = state.stamp.clone()
+            }
+        } else if mode == 1 && state.dash_stamp != state.stamp {
+            ensure_code_graph(s, read, mut state)?
+            if state.graph_cache is .Some(g) {
+                state.dash = collect_dashboard(project, s, read, g, state.arch_map)
+                state.dash_stamp = state.stamp.clone()
+            }
         }
-        return map_to_answer(m)
+        if mode == 2 {
+            if state.timeline_stamp == state.stamp {
+                if state.timeline_cache is .Some(tl) { return tl.clone() }
+            }
+            let j_opt: Option<Journal> = if has_notes(project) { try read_grant(project) } else { .None }
+            let tl = timeline_answer(s.project, read.index.tree, read.index.delta, j_opt)
+            state.timeline_stamp = state.stamp.clone()
+            state.timeline_cache = .Some(tl.clone())
+            return tl
+        }
+        let .Some(ans) = state.map_answer else { return map_to_answer(state.arch_map) }
+        return ans.clone()
     }
     if state.inbox_view {
         if mode == 2 { return facts_answer(read_fact_book(s,"")?) }
@@ -196,10 +297,14 @@ priv fn live_answer(project: LocalProject, mut state: WorkspaceView, mode: u64, 
     if state.exploring {
         let op = if mode == 1 { "calls" } else if mode == 2 { "callers" }
             else if mode == 3 { "tests" } else { "symbols" }
+        if mode == 0 && state.symbols_stamp == state.stamp {
+            if state.symbols_cache is .Some(cached_syms) { return cached_syms.clone() }
+        }
         let request = "$op   ${state.pivot}"
         if state.shown == request && state.rendered is .Some(last) { return last.clone() }
         let context = CodeContext { project:s.project.clone(),revision:"Revision ${read.index.number}   /   ${state.stamp[0..10]}" }
-        let g = linked_code(s.source,read.index,mut state.cache)?
+        ensure_code_graph(s, read, mut state)?
+        let .Some(g) = state.graph_cache else { fail Problem.Incomplete }
         let target = if mode == 0 { "" } else { state.pivot.clone() }
         let present = for node in g.spots { if "${node.file}::${node.label}" == target { break true } } else { false }
         if mode != 0 && !present {
@@ -207,9 +312,20 @@ priv fn live_answer(project: LocalProject, mut state: WorkspaceView, mode: u64, 
                 trust:"Select a current definition in Symbols." }
         }
         let answer = code_answer(g,op,target,context)?
+        if mode == 0 {
+            state.symbols_stamp = state.stamp.clone()
+            state.symbols_cache = .Some(answer.clone())
+        }
         state.rendered = .Some(answer.clone())
         state.shown = move request
         return answer
     }
-    with_reviews(project,read,files_mode(mode),"")?
+    if state.files_stamp == state.stamp && state.files_mode_key == mode {
+        if state.files_cache is .Some(fc) { return fc.clone() }
+    }
+    let files_ans = with_reviews(project,read,files_mode(mode),"")?
+    state.files_stamp = state.stamp.clone()
+    state.files_mode_key = mode
+    state.files_cache = .Some(files_ans.clone())
+    files_ans
 }

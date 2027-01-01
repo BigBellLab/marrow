@@ -1,6 +1,6 @@
 Package {
     name: "marrow"
-    version: "0.1.0"
+    version: "0.1.1"
     entry: "marrow.cli.main"
     windows: Windows {
         product: "Marrow"

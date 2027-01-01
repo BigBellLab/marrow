@@ -42,10 +42,23 @@ priv fn tab_mode(tab: u64) -> str {
     "resume"
 }
 
+priv fn sync_rail_offset(mut v: Notebook) {
+    let page = 120u64
+    if v.rows.is_empty() { v.offset = 0; return }
+    if v.selected >= v.rows.len() { v.selected = v.rows.len() - 1 }
+    if v.selected < v.offset || v.selected >= v.offset + page {
+        v.offset = (v.selected / page) * page
+    }
+}
+
 priv fn find_notes(mut v: Notebook, book: Answer) {
     v.rows.clear()
     v.offset = 0
     v.selected = 0
+    if v.filter == "" && v.focus_file == "" {
+        for i in 0..book.results.len() { v.rows.push(i) }
+        return
+    }
     let keyed: Vec<u64> = []
     let exact = for row in book.results {
         if (v.exploring && std.text.lower(row.title) == v.filter) || std.text.lower(row.topic) == v.filter || std.text.lower(row.id) == v.filter { break true }
@@ -164,6 +177,7 @@ priv enum UiMsg {
     SelectGalaxySym(u64) // spotlight one individual symbol inside a shattered cluster
     ClearGalaxySym
     MoveDelta(i64)       // -1 / +1
+    RailPage(i64)        // -1 prev 120 / +1 next 120 on large lists
     Search(str)
     ClearSearch
     CycleMapMode
@@ -225,35 +239,19 @@ priv fn select_best_hub(mut s: AppState) {
     for ri in 0..s.v.rows.len() {
         if s.book.results[s.v.rows[ri]].id == target_id {
             s.v.selected = ri
+            sync_rail_offset(mut s.v)
             break
         }
     }
 }
 
-priv fn reload_state(mut s: AppState, preserve_selection: bool)
-    needs { FileReader, Watcher, Folder, IndexDisk, std.sys.Fs } {
-    let prev_id = if preserve_selection && !s.v.unavailable && !s.v.rows.is_empty() {
-        s.book.results[s.v.rows[s.v.selected]].id.clone()
-    } else { "" }
-    let fresh: Option<Answer> = try live_answer(s.project,mut s.workspace,s.v.mode,mut s.monitor)
-    s.v.unavailable = fresh.is_none()
-    if fresh is .Some(data) {
-        s.book = data.clone()
-    } else {
-        s.monitor.partial = true
-        s.monitor.dirty = Set.new()
-        s.monitor.sweep = false
-        s.workspace.current = .None
-        s.workspace.rendered = .None
-        s.workspace.cache = CodeSession {}
-        s.book = Answer { project:"Locked",revision:"Waiting for access",trust:"",results:[],omitted:[] }
-        s.v.pending = 0
-    }
+priv fn finish_state_sync(mut s: AppState, prev_id: str, refresh_inbox: bool)
+    needs { FileReader, Folder, std.sys.Fs } {
     s.v.watch = if s.monitor.paused { "WATCH PAUSED  ·  CTRL P" }
         else if !s.monitor.active { "MANUAL CHECKS  ·  CTRL R" }
         else if s.monitor.partial { "PARTIAL WATCH  ·  CTRL R" }
         else { "LIVE WATCH  ·  100% LOCAL" }
-    if s.project.records != "" {
+    if refresh_inbox && s.project.records != "" {
         let box_check: Option<Inbox> = try inbox(s.project,false)
         s.v.inbox_count = if box_check is .Some(b) { b.items.len() } else { 0 }
     }
@@ -272,13 +270,36 @@ priv fn reload_state(mut s: AppState, preserve_selection: bool)
             }
         }
     }
+    sync_rail_offset(mut s.v)
+}
+
+priv fn reload_state(mut s: AppState, preserve_selection: bool, refresh_inbox: bool)
+    needs { FileReader, Watcher, Folder, IndexDisk, std.sys.Fs } {
+    let prev_id = if preserve_selection && !s.v.unavailable && !s.v.rows.is_empty() {
+        s.book.results[s.v.rows[s.v.selected]].id.clone()
+    } else { "" }
+    let fresh: Option<Answer> = try live_answer(s.project,mut s.workspace,s.v.mode,mut s.monitor)
+    s.v.unavailable = fresh.is_none()
+    if fresh is .Some(data) {
+        s.book = move data
+    } else {
+        s.monitor.partial = true
+        s.monitor.dirty = Set.new()
+        s.monitor.sweep = false
+        s.workspace.current = .None
+        invalidate_view_caches(mut s.workspace)
+        s.workspace.cache = CodeSession {}
+        s.book = Answer { project:"Locked",revision:"Waiting for access",trust:"",results:[],omitted:[] }
+        s.v.pending = 0
+    }
+    finish_state_sync(mut s, prev_id, refresh_inbox)
 }
 
 priv fn clamp_pan(mut v: Notebook) {
     if v.map_mode == 1 {
-        // Galaxy bounds: keeps constellation always reachable in view
-        let lim_x = if v.zoom < 145 { 180.0f32 } else { 420.0f32 }
-        let lim_y = if v.zoom < 145 { 120.0f32 } else { 270.0f32 }
+        // Galaxy bounds: keeps every outer sphere comfortably reachable at deep zoom
+        let lim_x = if v.zoom < 145 { 240.0f32 } else { 520.0f32 }
+        let lim_y = if v.zoom < 145 { 160.0f32 } else { 340.0f32 }
         v.pan_x = std.f32.clamp(v.pan_x, -lim_x, lim_x)
         v.pan_y = std.f32.clamp(v.pan_y, -lim_y, lim_y)
     } else if v.map_mode == 2 {
@@ -307,8 +328,8 @@ priv fn apply_msg(mut s: AppState, move msg: UiMsg)
             else if which == 1 { s.v.mode = 1 }
             else if which == 2 { s.v.mode = 2 }
             else { s.v.mode = 0 }
-            s.monitor.sweep = true
-            reload_state(mut s,false)
+            // Never force a full-disk watcher sweep on tab switches — OS watchers & Recheck handle updates!
+            reload_state(mut s,false,which == 1 || which == 3)
             if which == 0 { select_best_hub(mut s) }
         }
         .SubTab(tab) => {
@@ -319,10 +340,10 @@ priv fn apply_msg(mut s: AppState, move msg: UiMsg)
                 s.v.pivot = s.workspace.pivot.clone()
             }
             s.v.mode = tab
-            reload_state(mut s,false)
+            reload_state(mut s,false,s.v.inbox_view)
         }
         .SelectRow(idx) => {
-            if idx < s.v.rows.len() { s.v.selected = idx }
+            if idx < s.v.rows.len() { s.v.selected = idx; sync_rail_offset(mut s.v) }
         }
         .SelectCapNode(node_idx) => {
             s.v.selected_sym = .None
@@ -331,6 +352,7 @@ priv fn apply_msg(mut s: AppState, move msg: UiMsg)
                 for ri in 0..s.v.rows.len() {
                     if s.book.results[s.v.rows[ri]].id == target_id {
                         s.v.selected = ri
+                        sync_rail_offset(mut s.v)
                         break
                     }
                 }
@@ -343,6 +365,7 @@ priv fn apply_msg(mut s: AppState, move msg: UiMsg)
                 for ri in 0..s.v.rows.len() {
                     if s.book.results[s.v.rows[ri]].id == n.id {
                         s.v.selected = ri
+                        sync_rail_offset(mut s.v)
                         break
                     }
                 }
@@ -371,6 +394,19 @@ priv fn apply_msg(mut s: AppState, move msg: UiMsg)
                 let d = delta.to_u64()
                 s.v.selected = std.num.min(s.v.rows.len() - 1,s.v.selected + d)
             }
+            sync_rail_offset(mut s.v)
+        }
+        .RailPage(dir) => {
+            let page = 120u64
+            let total = s.v.rows.len()
+            if total <= page { return }
+            if dir < 0 {
+                if s.v.offset >= page { s.v.offset -= page } else { s.v.offset = 0 }
+            } else {
+                let next_off = s.v.offset + page
+                if next_off < total { s.v.offset = next_off }
+            }
+            s.v.selected = std.num.min(total - 1, s.v.offset)
         }
         .Search(q) => {
             s.v.focus_file = ""
@@ -401,7 +437,7 @@ priv fn apply_msg(mut s: AppState, move msg: UiMsg)
                     can_review:lp.records != "" && lp.reviewer != "", map_view:true, mode:0, map_mode:keep_mode }
                 s.project = move lp
                 s.book = Answer { project:"Loading",revision:"",trust:"",results:[],omitted:[] }
-                reload_state(mut s,false)
+                reload_state(mut s,false,true)
                 select_best_hub(mut s)
             }
         }
@@ -422,7 +458,7 @@ priv fn apply_msg(mut s: AppState, move msg: UiMsg)
                 s.v.exploring = false
                 s.workspace.exploring = false
                 s.v.mode = 0
-                reload_state(mut s,true)
+                reload_state(mut s,true,false)
             }
         }
         .ZoomDelta(dz) => {
@@ -463,13 +499,13 @@ priv fn apply_msg(mut s: AppState, move msg: UiMsg)
         }
         .Recheck => {
             s.monitor.sweep = true
-            reload_state(mut s,true)
+            reload_state(mut s,true,true)
             s.v.notice = "FILES RECHECKED"
         }
         .ToggleWatch => {
             s.monitor.paused = !s.monitor.paused
             s.monitor.sweep = true
-            reload_state(mut s,true)
+            reload_state(mut s,true,true)
         }
         .AcceptSelected => {
             if s.v.can_review && !s.v.unavailable && !s.v.rows.is_empty() && s.v.inbox_view && s.v.mode == 0 {
@@ -479,8 +515,8 @@ priv fn apply_msg(mut s: AppState, move msg: UiMsg)
                         action:"accept",actor:s.project.reviewer.clone(),target:sel.id.clone(),reason:"Approved in Marrow Desktop"
                     })
                     if res.is_some() {
-                        s.monitor.sweep = true
-                        reload_state(mut s,false)
+                        invalidate_note_caches(mut s.workspace)
+                        reload_state(mut s,false,true)
                         s.v.notice = "PROPOSAL ACCEPTED"
                     } else { s.v.notice = "REVIEW REFUSED (CHECK CITATIONS)" }
                 }
@@ -494,8 +530,8 @@ priv fn apply_msg(mut s: AppState, move msg: UiMsg)
                         action:"reject",actor:s.project.reviewer.clone(),target:sel.id.clone(),reason:"Dismissed in Marrow Desktop"
                     })
                     if res.is_some() {
-                        s.monitor.sweep = true
-                        reload_state(mut s,false)
+                        invalidate_note_caches(mut s.workspace)
+                        reload_state(mut s,false,true)
                         s.v.notice = "PROPOSAL REJECTED"
                     } else { s.v.notice = "REJECT REFUSED" }
                 }
@@ -509,8 +545,8 @@ priv fn apply_msg(mut s: AppState, move msg: UiMsg)
                         action:"reverse",actor:s.project.reviewer.clone(),target:sel.id.clone(),reason:"Reversed in Marrow Desktop"
                     })
                     if res.is_some() {
-                        s.monitor.sweep = true
-                        reload_state(mut s,false)
+                        invalidate_note_caches(mut s.workspace)
+                        reload_state(mut s,false,true)
                         s.v.notice = "REVERSED (PRIOR RESTORED)"
                     } else { s.v.notice = "UNDO REFUSED" }
                 }
@@ -525,7 +561,7 @@ priv fn apply_msg(mut s: AppState, move msg: UiMsg)
         }
         .Tick => {
             if has_updates(mut s.monitor) {
-                reload_state(mut s,true)
+                reload_state(mut s,true,true)
             }
         }
     }
@@ -628,7 +664,7 @@ priv fn draw_topbar(s: AppState, mut v: ui.View<UiMsg>) {
             v.row("brand", ui.Box { w: .Hug, h: .Fill, gap: 10.0, align: .Center }) { mut v =>
                 draw_marrow_emblem(mut v)
                 v.text("wm", "MARROW", wm_st)
-                draw_ink_stamp(mut v, "ver", "0.1.0", c_crimson(), c_void())
+                draw_ink_stamp(mut v, "ver", "0.1.1", c_crimson(), c_void())
             }
             // Primary BLOOD-editorial nav tabs
             v.row("nav", ui.Box { w: .Hug, h: .Fill, gap: 2.0, align: .Center }) { mut v =>
@@ -737,7 +773,39 @@ priv fn draw_rail(s: AppState, mut v: ui.View<UiMsg>) {
                 v.rect("rh-r", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
             }
         }
-        // Scrollable 1:1 accessible index list
+        // Windowed pager strip for massive lists (>120 rows, e.g. 52k symbols or 4.3k files)
+        // Keeps rail rendering strictly O(120) widgets per frame -> buttery 60fps on any repo!
+        let total_rows = s.v.rows.len()
+        let page_sz = 120u64
+        let page_start = if s.v.offset < total_rows { s.v.offset } else { 0u64 }
+        let page_end = std.num.min(total_rows, page_start + page_sz)
+        if total_rows > page_sz {
+            let pg_btn = v.style(ui.Style {
+                bg: .Some(c_card()), hover_bg: .Some(c_hover()), border_w: 1.0, border: .Some(c_border()),
+                color: .Some(c_bone_mid()), corners: ui.CornerShape.Sharp,
+                pad: ui.Insets { left: 7.0, top: 2.0, right: 7.0, bottom: 2.0 }, font: mono_font(10.0, true),
+            })
+            let pg_lbl = v.style(ui.Style { color: .Some(c_stone()), font: tab_font(10.0) })
+            v.row("rail-pg", ui.Box {
+                w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, justify: .SpaceBetween,
+                pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0 },
+                style: v.style(ui.Style { bg: .Some(c_void()) }),
+            }) { mut v =>
+                v.button_styled("pg-prev", "<", pg_btn, UiMsg.RailPage(-1))
+                v.text("pg-info", "${page_start + 1}-${page_end} / $total_rows", pg_lbl)
+                v.button_styled("pg-next", ">", pg_btn, UiMsg.RailPage(1))
+            }
+            v.rect("pg-r", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
+        }
+        // Scrollable 1:1 accessible index list (capped to 120 visible window items per frame)
+        let sub_st = v.style(ui.Style { color: .Some(c_stone()), font: mono_font(10.5, false) })
+        let bar_on = v.style(ui.Style { bg: .Some(c_crimson()) })
+        let bar_off = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        let tag_sel = v.style(ui.Style { color: .Some(c_crimson_hot()), font: mono_font(10.0, true) })
+        let tag_amb = v.style(ui.Style { color: .Some(c_amber()), font: mono_font(10.0, true) })
+        let tag_crim = v.style(ui.Style { color: .Some(c_crimson()), font: mono_font(10.0, true) })
+        let tag_st = v.style(ui.Style { color: .Some(c_stone()), font: mono_font(10.0, true) })
+        let tag_bone = v.style(ui.Style { color: .Some(c_bone()), font: mono_font(10.0, true) })
         v.scroll("list", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             v.col("items", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
                 if s.v.rows.is_empty() {
@@ -746,19 +814,21 @@ priv fn draw_rail(s: AppState, mut v: ui.View<UiMsg>) {
                         v.text("em", "no matching entries.", empty_st)
                     }
                 } else {
-                    for ri in 0..s.v.rows.len() {
+                    for ri in page_start..page_end {
                         let f = s.book.results[s.v.rows[ri]]
                         let is_sel = ri == s.v.selected
-                        let acc = accent_for_finding(f)
-                        let tag_st = v.style(ui.Style { color: .Some(if is_sel { c_crimson_hot() } else { acc }), font: mono_font(10.0, true) })
-                        let bar_st = v.style(ui.Style { bg: .Some(if is_sel { c_crimson() } else { ui.Color.clear() }) })
-                        let sub_st = v.style(ui.Style { color: .Some(c_stone()), font: mono_font(10.5, false) })
+                        let t_st = if is_sel { tag_sel }
+                            else if f.kind == "failure" || f.status == "review" || f.status == "interrupted" || f.status == "unavailable" { tag_sel }
+                            else if f.status == "pending" || f.kind == "conflict" { tag_crim }
+                            else if f.status == "recorded" || f.kind == "decision" || f.kind == "test" { tag_amb }
+                            else if f.status == "superseded" { tag_st }
+                            else { tag_bone }
                         v.col_at("rowwrap", ri, ui.Box { w: .Fill, h: .Hug }) { mut v =>
                             v.row("row", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
                                 v.on_click(UiMsg.SelectRow(ri))
-                                v.rect("accent", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 52.0 }, style: bar_st })
+                                v.rect("accent", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 52.0 }, style: if is_sel { bar_on } else { bar_off } })
                                 v.col("body", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: if is_sel { row_sel } else { row_idle } }) { mut v =>
-                                    v.text("meta", "${f.topic} / ${status_stamp_label(f)}", tag_st)
+                                    v.text("meta", "${f.topic} / ${status_stamp_label(f)}", t_st)
                                     v.text("title", f.title, if is_sel { title_st } else { title_dim })
                                     v.text("by", f.byline, sub_st)
                                 }
@@ -1087,6 +1157,12 @@ priv fn marrow_cluster_ink(n: MapNode, idx: u64, sel_idx: u64, alpha: f32) -> ui
     col_rgb(0xC94B63u32, alpha)
 }
 
+priv fn trunc_galaxy_label(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let cut = s.floor_char_boundary(if max_bytes > 1 { max_bytes - 1 } else { 1 })
+    "${s[0..cut]}…"
+}
+
 // --- HIERARCHICAL LOD GALAXY CONSTELLATION (Bone & Crimson + Graphify 3-Stage LOD) ---
 priv fn draw_galaxy_map(s: AppState, mut v: ui.View<UiMsg>) {
     let m = s.workspace.arch_map
@@ -1099,13 +1175,15 @@ priv fn draw_galaxy_map(s: AppState, mut v: ui.View<UiMsg>) {
     }
 
     let vp = v.vp()
-    let zf = s.v.zoom.to_f32() / 100.0
+    let raw_zf = s.v.zoom.to_f32() / 100.0
     let px_f = s.v.pan_x
     let py_f = s.v.pan_y
     let cw = std.f32.max(660.0, vp.w - 306.0)
     let ch = std.f32.max(400.0, vp.h - 140.0)
     let ox = cw * 0.5
     let oy = ch * 0.5
+    let fit_scale = std.f32.clamp(std.f32.min((cw - 68.0) / 960.0, (ch - 60.0) / 600.0), 0.72, 1.0)
+    let zf = raw_zf * fit_scale
     let shattered = s.v.zoom >= 145
     let active_sym: Option<u64> = if shattered { s.v.selected_sym } else { .None }
 
@@ -1167,37 +1245,48 @@ priv fn draw_galaxy_map(s: AppState, mut v: ui.View<UiMsg>) {
                 }
             })
 
-            // Ambient BLOOD/MARROW obsidian atmosphere: subtle rotating orbital reticles,
-            // precision crosshair hairlines, and micro bone-dust starfield (straight from blood-lang.org)
-            v.canvas("gal-atmo", ui.Size { w: cw, h: ch }) { mut ctx, _t =>
-                let ctr = ui.canvas.Pt.new(ox, oy)
-                let ring_hair = ui.canvas.StrokeStyle { width: 0.9, ink: col_rgb(0xEFECE4u32, 0.045) }
-                let ring_spin = ui.canvas.StrokeStyle {
-                    width: 1.0, ink: col_rgb(0xDC1F3Au32, 0.10),
-                    drift: ui.canvas.Drift.Spin { rad_per_s: 0.04 },
+            // Ambient BLOOD/MARROW obsidian atmosphere: orbital reticles in Macro mode,
+            // ultra-quiet star-dust ONLY when shattered so spheres never fight background rings!
+            if !shattered {
+                v.canvas("gal-atmo", ui.Size { w: cw, h: ch }) { mut ctx, _t =>
+                    let ctr = ui.canvas.Pt.new(ox, oy)
+                    let ring_hair = ui.canvas.StrokeStyle { width: 0.9, ink: col_rgb(0xEFECE4u32, 0.045) }
+                    let ring_spin = ui.canvas.StrokeStyle {
+                        width: 1.0, ink: col_rgb(0xDC1F3Au32, 0.10),
+                        drift: ui.canvas.Drift.Spin { rad_per_s: 0.04 },
+                    }
+                    let ring_rev = ui.canvas.StrokeStyle {
+                        width: 0.9, ink: col_rgb(0xEFECE4u32, 0.07),
+                        drift: ui.canvas.Drift.Spin { rad_per_s: -0.028 },
+                    }
+                    ctx.ring(ctr, 150.0, 0.0, 6.283185, 1.0, ring_hair)
+                    ctx.ring(ctr, 245.0, 0.0, 6.283185, 1.0, ring_hair)
+                    ctx.ring(ctr, 150.0, 0.4, 1.1, 1.0, ring_spin)
+                    ctx.ring(ctr, 150.0, 3.55, 4.25, 1.0, ring_spin)
+                    ctx.ring(ctr, 245.0, 1.9, 2.75, 1.0, ring_rev)
+                    ctx.ring(ctr, 245.0, 5.1, 5.85, 1.0, ring_rev)
+                    let axis = ui.canvas.StrokeStyle { width: 0.8, ink: col_rgb(0xEFECE4u32, 0.035) }
+                    ctx.line(ui.canvas.Pt.new(ox - 275.0, oy), ui.canvas.Pt.new(ox + 275.0, oy), axis)
+                    ctx.line(ui.canvas.Pt.new(ox, oy - 265.0), ui.canvas.Pt.new(ox, oy + 265.0), axis)
+                    let dust_bone = ui.canvas.StrokeStyle { width: 1.2, ink: col_rgb(0xEFECE4u32, 0.14) }
+                    let dust_crim = ui.canvas.StrokeStyle { width: 1.3, ink: col_rgb(0xDC1F3Au32, 0.22) }
+                    for k in 0u64..34u64 {
+                        let sx = 24.0 + (((k * 173 + 41) % 1000).to_f32() / 1000.0) * (cw - 48.0)
+                        let sy = 20.0 + (((k * 107 + 29) % 1000).to_f32() / 1000.0) * (ch - 40.0)
+                        let st = if k % 7 == 0 { dust_crim } else { dust_bone }
+                        ctx.ring(ui.canvas.Pt.new(sx, sy), 0.6, 0.0, 6.283185, 1.0, st)
+                    }
                 }
-                let ring_rev = ui.canvas.StrokeStyle {
-                    width: 0.9, ink: col_rgb(0xEFECE4u32, 0.07),
-                    drift: ui.canvas.Drift.Spin { rad_per_s: -0.028 },
-                }
-                ctx.ring(ctr, 150.0, 0.0, 6.283185, 1.0, ring_hair)
-                ctx.ring(ctr, 245.0, 0.0, 6.283185, 1.0, ring_hair)
-                ctx.ring(ctr, 150.0, 0.4, 1.1, 1.0, ring_spin)
-                ctx.ring(ctr, 150.0, 3.55, 4.25, 1.0, ring_spin)
-                ctx.ring(ctr, 245.0, 1.9, 2.75, 1.0, ring_rev)
-                ctx.ring(ctr, 245.0, 5.1, 5.85, 1.0, ring_rev)
-                // Precision subtle axis ticks
-                let axis = ui.canvas.StrokeStyle { width: 0.8, ink: col_rgb(0xEFECE4u32, 0.035) }
-                ctx.line(ui.canvas.Pt.new(ox - 275.0, oy), ui.canvas.Pt.new(ox + 275.0, oy), axis)
-                ctx.line(ui.canvas.Pt.new(ox, oy - 265.0), ui.canvas.Pt.new(ox, oy + 265.0), axis)
-                // Micro bone & crimson star-dust specks
-                let dust_bone = ui.canvas.StrokeStyle { width: 1.2, ink: col_rgb(0xEFECE4u32, 0.15) }
-                let dust_crim = ui.canvas.StrokeStyle { width: 1.3, ink: col_rgb(0xDC1F3Au32, 0.24) }
-                for k in 0u64..34u64 {
-                    let sx = 24.0 + (((k * 173 + 41) % 1000).to_f32() / 1000.0) * (cw - 48.0)
-                    let sy = 20.0 + (((k * 107 + 29) % 1000).to_f32() / 1000.0) * (ch - 40.0)
-                    let st = if k % 7 == 0 { dust_crim } else { dust_bone }
-                    ctx.ring(ui.canvas.Pt.new(sx, sy), 0.6, 0.0, 6.283185, 1.0, st)
+            } else {
+                v.canvas_static("gal-dust", ui.Size { w: cw, h: ch }) { mut ctx =>
+                    let dust_bone = ui.canvas.StrokeStyle { width: 1.0, ink: col_rgb(0xEFECE4u32, 0.08) }
+                    let dust_crim = ui.canvas.StrokeStyle { width: 1.1, ink: col_rgb(0xDC1F3Au32, 0.13) }
+                    for k in 0u64..28u64 {
+                        let sx = 24.0 + (((k * 173 + 41) % 1000).to_f32() / 1000.0) * (cw - 48.0)
+                        let sy = 20.0 + (((k * 107 + 29) % 1000).to_f32() / 1000.0) * (ch - 40.0)
+                        let st = if k % 7 == 0 { dust_crim } else { dust_bone }
+                        ctx.ring(ui.canvas.Pt.new(sx, sy), 0.55, 0.0, 6.283185, 1.0, st)
+                    }
                 }
             }
 
@@ -1206,7 +1295,6 @@ priv fn draw_galaxy_map(s: AppState, mut v: ui.View<UiMsg>) {
                 // LOD 0 — MACRO CONSTELLATION (zoom < 145%):
                 // ONE single clean Bone & Crimson dot per cluster + gossamer web + live
                 // arterial pulse along the active cluster's strongest arteries!
-                // Click any dot (or zoom past 145%) to SHATTER into its spherical constellation.
                 // =========================================================================
                 v.canvas("gal-macro-edges", ui.Size { w: cw, h: ch }) { mut ctx, _t =>
                     let web_st = ui.canvas.StrokeStyle { width: 0.85, ink: col_rgb(0x9E9A94u32, 0.19) }
@@ -1232,7 +1320,6 @@ priv fn draw_galaxy_map(s: AppState, mut v: ui.View<UiMsg>) {
                         }
                         drawn += 1
                     }
-                    // GPU-animated arterial pulses on the active hub's top connections
                     let pulsed = 0u64
                     for e in m.edges {
                         if pulsed >= 8 { break }
@@ -1261,7 +1348,6 @@ priv fn draw_galaxy_map(s: AppState, mut v: ui.View<UiMsg>) {
                             ctx.ring(pt, r + 2.8, 0.0, 6.283185, 1.0, ui.canvas.StrokeStyle { width: 2.0, ink: aura })
                         }
                         if i == sel_idx {
-                            // Precision rotating BLOOD targeting reticle
                             let ret = ui.canvas.StrokeStyle {
                                 width: 1.5, ink: col_rgb(0xFF3B56u32, 0.92),
                                 drift: ui.canvas.Drift.Spin { rad_per_s: 0.45 },
@@ -1276,7 +1362,6 @@ priv fn draw_galaxy_map(s: AppState, mut v: ui.View<UiMsg>) {
                         }
                     }
                 }
-                // Crisp minimal tag on the active target cluster only (keeps Macro clean & zero-clutter!)
                 if sel_idx < m.nodes.len() {
                     let sn = m.nodes[sel_idx]
                     let sx = ox + (sn.gx + px_f) * zf
@@ -1293,7 +1378,6 @@ priv fn draw_galaxy_map(s: AppState, mut v: ui.View<UiMsg>) {
                         }
                     }
                 }
-                // Clickable cluster orbs: click any big dot to SHATTER & zoom straight into its sphere!
                 let hit_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(col_rgb(0xFF3B56u32, 0.16)), corners: ui.CornerShape.Circle })
                 for i in 0..m.nodes.len() {
                     let n = m.nodes[i]
@@ -1310,81 +1394,132 @@ priv fn draw_galaxy_map(s: AppState, mut v: ui.View<UiMsg>) {
             } else {
                 // =========================================================================
                 // LOD 1 & LOD 2 — SHATTERED SPHERICAL CONSTELLATIONS (zoom >= 145%):
-                // Each big cluster dot is GONE — broken apart into a TIGHT, SEPARATE
-                // Bone & Crimson spherical web of its real files, functions, and tests!
-                // Clicking any symbol dims unrelated nodes and fires GPU-pulsing Arterial
-                // Crimson (incoming) & Marrow Gold (outgoing) call rays!
+                // Dynamic <=200-stroke GPU canvas batches guarantee ZERO dropped dots and
+                // ZERO bald spheres across all 48 clusters, clean representative cross-bridges,
+                // and exact AABB collision-free single-line labels!
                 // =========================================================================
                 let spotlight = active_sym.is_some()
 
-                // Layer 0a: Subtle sphere perimeter halos + delicate long inter-cluster bridges
-                v.canvas("gal-sym-cross", ui.Size { w: cw, h: ch }) { mut ctx, _t =>
-                    // Faint orbital perimeter hairlines framing each visible shattered sphere
-                    let halos = 0u64
-                    for ci in 0..m.nodes.len() {
-                        if halos >= 40 { break }
-                        let cn = m.nodes[ci]
-                        let cx = ox + (cn.gx + px_f) * zf
-                        let cy = oy + (cn.gy + py_f) * zf
-                        let sr = cn.sphere_r * zf + 6.0
-                        if cx + sr < -10.0 || cy + sr < -10.0 || cx - sr > cw + 10.0 || cy - sr > ch + 10.0 { continue }
-                        let rim_a = if spotlight { 0.05 } else if ci == sel_idx { 0.24 } else { 0.11 }
-                        let rim_col = marrow_cluster_ink(cn, ci, sel_idx, rim_a)
-                        ctx.ring(ui.canvas.Pt.new(cx, cy), sr, 0.0, 6.283185, 1.0, ui.canvas.StrokeStyle { width: 0.85, ink: rim_col })
-                        halos += 1
-                    }
-                    // Delicate cross-cluster call bridges visible in the viewport
-                    let cross_st = ui.canvas.StrokeStyle {
-                        width: 0.7,
-                        ink: col_rgb(0x8A8680u32, if spotlight { 0.04 } else { 0.15 }),
-                    }
-                    let drawn = 0u64
-                    for se in m.sym_edges {
-                        if !se.cross { continue }
-                        if drawn >= 195 { break }
-                        if active_sym is .Some(tsi) {
-                            if se.from == tsi || se.to == tsi { continue }
-                        }
-                        let a = m.satellites[se.from]
-                        let b = m.satellites[se.to]
-                        let x1 = ox + (a.gx + px_f) * zf
-                        let y1 = oy + (a.gy + py_f) * zf
-                        let x2 = ox + (b.gx + px_f) * zf
-                        let y2 = oy + (b.gy + py_f) * zf
-                        let a_in = x1 >= -24.0 && x1 <= cw + 24.0 && y1 >= -24.0 && y1 <= ch + 24.0
-                        let b_in = x2 >= -24.0 && x2 <= cw + 24.0 && y2 >= -24.0 && y2 <= ch + 24.0
-                        if !a_in && !b_in { continue }
-                        ctx.line(ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(x2, y2), cross_st)
-                        drawn += 1
+                // Collect visible satellites once for zero-drop batched rendering
+                let vis_sats: Vec<u64> = []
+                for si in 0..m.satellites.len() {
+                    let sat = m.satellites[si]
+                    let sx = ox + (sat.gx + px_f) * zf
+                    let sy = oy + (sat.gy + py_f) * zf
+                    if sx >= -18.0 && sy >= -18.0 && sx <= cw + 18.0 && sy <= ch + 18.0 {
+                        vis_sats.push(si)
                     }
                 }
 
-                // Layer 0b: Crisp crystalline INTERNAL web inside visible shattered spheres + LOD 2 spotlight rays!
-                v.canvas("gal-sym-intra", ui.Size { w: cw, h: ch }) { mut ctx, _t =>
-                    let intra_st = ui.canvas.StrokeStyle {
-                        width: 0.78,
-                        ink: col_rgb(0xC9C3B8u32, if spotlight { 0.05 } else { 0.28 }),
-                    }
-                    let drawn = 0u64
-                    for se in m.sym_edges {
-                        if se.cross { continue }
-                        if drawn >= 200 { break }
-                        if active_sym is .Some(tsi) {
-                            if se.from == tsi || se.to == tsi { continue }
-                        }
-                        let a = m.satellites[se.from]
-                        let b = m.satellites[se.to]
-                        let x1 = ox + (a.gx + px_f) * zf
-                        let y1 = oy + (a.gy + py_f) * zf
-                        let x2 = ox + (b.gx + px_f) * zf
-                        let y2 = oy + (b.gy + py_f) * zf
-                        if (x1 < -20.0 && x2 < -20.0) || (x1 > cw + 20.0 && x2 > cw + 20.0) ||
-                           (y1 < -20.0 && y2 < -20.0) || (y1 > ch + 20.0 && y2 > ch + 20.0) { continue }
-                        ctx.line(ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(x2, y2), intra_st)
-                        drawn += 1
-                    }
-                    // LOD 2: Vivid Arterial Crimson incoming caller rays + Marrow Gold outgoing callee rays!
+                // Collect visible representative cross-cluster bridges (max 2 per cluster pair in LOD 1 -> zero hairball!)
+                let vis_cross: Vec<u64> = []
+                let pair_counts: Map<u64,u64> = Map.new()
+                for ei in 0..m.sym_edges.len() {
+                    let se = m.sym_edges[ei]
+                    if !se.cross { continue }
                     if active_sym is .Some(tsi) {
+                        if se.from == tsi || se.to == tsi { continue }
+                    }
+                    let a = m.satellites[se.from]
+                    let b = m.satellites[se.to]
+                    let x1 = ox + (a.gx + px_f) * zf
+                    let y1 = oy + (a.gy + py_f) * zf
+                    let x2 = ox + (b.gx + px_f) * zf
+                    let y2 = oy + (b.gy + py_f) * zf
+                    let a_in = x1 >= -24.0 && x1 <= cw + 24.0 && y1 >= -24.0 && y1 <= ch + 24.0
+                    let b_in = x2 >= -24.0 && x2 <= cw + 24.0 && y2 >= -24.0 && y2 <= ch + 24.0
+                    if !a_in && !b_in { continue }
+                    let lo = std.num.min(a.owner, b.owner)
+                    let hi = std.num.max(a.owner, b.owner)
+                    let pkey = lo * 64u64 + hi
+                    let cur = pair_counts.lookup(pkey) ?? 0u64
+                    if cur >= 2 { continue }
+                    pair_counts.insert(pkey, cur + 1)
+                    vis_cross.push(ei)
+                }
+
+                // Collect fair per-cluster intra-cluster spokes (every visible sphere gets its crystalline web!)
+                let vis_intra: Vec<u64> = []
+                let intra_per_c = Vec.filled<u64>(m.nodes.len(), 0u64)
+                for ei in 0..m.sym_edges.len() {
+                    let se = m.sym_edges[ei]
+                    if se.cross { continue }
+                    if active_sym is .Some(tsi) {
+                        if se.from == tsi || se.to == tsi { continue }
+                    }
+                    let a = m.satellites[se.from]
+                    let b = m.satellites[se.to]
+                    let ow = a.owner
+                    if ow < intra_per_c.len() && intra_per_c[ow] >= 26 { continue }
+                    let x1 = ox + (a.gx + px_f) * zf
+                    let y1 = oy + (a.gy + py_f) * zf
+                    let x2 = ox + (b.gx + px_f) * zf
+                    let y2 = oy + (b.gy + py_f) * zf
+                    if (x1 < -20.0 && x2 < -20.0) || (x1 > cw + 20.0 && x2 > cw + 20.0) ||
+                       (y1 < -20.0 && y2 < -20.0) || (y1 > ch + 20.0 && y2 > ch + 20.0) { continue }
+                    if ow < intra_per_c.len() { intra_per_c[ow] += 1 }
+                    vis_intra.push(ei)
+                }
+
+                // Layer 0a: Perimeter orbital halos for ALL visible spheres (<=48 strokes -> 1 static canvas)
+                v.canvas_static("gal-halos", ui.Size { w: cw, h: ch }) { mut ctx =>
+                    for ci in 0..m.nodes.len() {
+                        let cn = m.nodes[ci]
+                        let cx = ox + (cn.gx + px_f) * zf
+                        let cy = oy + (cn.gy + py_f) * zf
+                        let sr = cn.sphere_r * zf + 5.0
+                        if cx + sr < -10.0 || cy + sr < -10.0 || cx - sr > cw + 10.0 || cy - sr > ch + 10.0 { continue }
+                        let rim_a = if spotlight { 0.05 } else if ci == sel_idx { 0.28 } else { 0.14 }
+                        let rim_col = marrow_cluster_ink(cn, ci, sel_idx, rim_a)
+                        ctx.ring(ui.canvas.Pt.new(cx, cy), sr, 0.0, 6.283185, 1.0, ui.canvas.StrokeStyle { width: 0.9, ink: rim_col })
+                    }
+                }
+
+                // Layer 0b: Representative cross-cluster arteries (batched <=200 strokes/canvas)
+                let cross_batches = (vis_cross.len() + 199u64) / 200u64
+                for bi in 0..cross_batches {
+                    let b_start = bi * 200u64
+                    let b_end = std.num.min(vis_cross.len(), b_start + 200u64)
+                    v.canvas_static("gal-cross-$bi", ui.Size { w: cw, h: ch }) { mut ctx =>
+                        let cross_st = ui.canvas.StrokeStyle {
+                            width: 0.72,
+                            ink: col_rgb(0x8A8680u32, if spotlight { 0.035 } else { 0.13 }),
+                        }
+                        for idx in b_start..b_end {
+                            let se = m.sym_edges[vis_cross[idx]]
+                            let a = m.satellites[se.from]
+                            let b = m.satellites[se.to]
+                            let p0 = ui.canvas.Pt.new(ox + (a.gx + px_f) * zf, oy + (a.gy + py_f) * zf)
+                            let p1 = ui.canvas.Pt.new(ox + (b.gx + px_f) * zf, oy + (b.gy + py_f) * zf)
+                            ctx.line(p0, p1, cross_st)
+                        }
+                    }
+                }
+
+                // Layer 0c: Crystalline internal web inside EVERY visible sphere (batched <=200 strokes/canvas)
+                let intra_batches = (vis_intra.len() + 199u64) / 200u64
+                for bi in 0..intra_batches {
+                    let b_start = bi * 200u64
+                    let b_end = std.num.min(vis_intra.len(), b_start + 200u64)
+                    v.canvas_static("gal-intra-$bi", ui.Size { w: cw, h: ch }) { mut ctx =>
+                        let intra_st = ui.canvas.StrokeStyle {
+                            width: 0.78,
+                            ink: col_rgb(0xC9C3B8u32, if spotlight { 0.05 } else { 0.27 }),
+                        }
+                        for idx in b_start..b_end {
+                            let se = m.sym_edges[vis_intra[idx]]
+                            let a = m.satellites[se.from]
+                            let b = m.satellites[se.to]
+                            let p0 = ui.canvas.Pt.new(ox + (a.gx + px_f) * zf, oy + (a.gy + py_f) * zf)
+                            let p1 = ui.canvas.Pt.new(ox + (b.gx + px_f) * zf, oy + (b.gy + py_f) * zf)
+                            ctx.line(p0, p1, intra_st)
+                        }
+                    }
+                }
+
+                // Layer 0d: LOD 2 Spotlight Rays (animated GPU arterial pulses on incoming callers!)
+                if active_sym is .Some(tsi) {
+                    v.canvas("gal-spot-rays", ui.Size { w: cw, h: ch }) { mut ctx, _t =>
                         let in_ray = ui.canvas.StrokeStyle { width: 1.35, ink: col_rgb(0xFF3B56u32, 0.88) }
                         let out_ray = ui.canvas.StrokeStyle { width: 1.35, ink: col_rgb(0xE8C170u32, 0.88) }
                         let in_pulse = ui.canvas.StrokeStyle {
@@ -1394,7 +1529,7 @@ priv fn draw_galaxy_map(s: AppState, mut v: ui.View<UiMsg>) {
                         let rays = 0u64
                         for se in m.sym_edges {
                             if se.from != tsi && se.to != tsi { continue }
-                            if rays >= 46 { break }
+                            if rays >= 110 { break }
                             let a = m.satellites[se.from]
                             let b = m.satellites[se.to]
                             let p0 = ui.canvas.Pt.new(ox + (a.gx + px_f) * zf, oy + (a.gy + py_f) * zf)
@@ -1403,7 +1538,7 @@ priv fn draw_galaxy_map(s: AppState, mut v: ui.View<UiMsg>) {
                                 ctx.line(p0, p1, out_ray)
                             } else {
                                 ctx.line(p0, p1, in_ray)
-                                if rays < 14 {
+                                if rays < 16 {
                                     let mid = ui.canvas.Pt.new((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5)
                                     ctx.pulse(p0, mid, p1, 0.0, 0.24, 14.0, in_pulse)
                                 }
@@ -1413,111 +1548,83 @@ priv fn draw_galaxy_map(s: AppState, mut v: ui.View<UiMsg>) {
                     }
                 }
 
-                // Layer 1 & 2: Visible shattered symbol spheres (viewport-culled first -> 0 drops!)
-                v.canvas("gal-sym-a", ui.Size { w: cw, h: ch }) { mut ctx, _t =>
-                    let drawn = 0u64
-                    for si in 0..m.satellites.len() {
-                        let sat = m.satellites[si]
-                        let sx = ox + (sat.gx + px_f) * zf
-                        let sy = oy + (sat.gy + py_f) * zf
-                        if sx < -18.0 || sy < -18.0 || sx > cw + 18.0 || sy > ch + 18.0 { continue }
-                        if drawn >= 210 { break }
-                        let r = std.f32.clamp(sat.sr * (0.62 + zf * 0.36), 2.1, 8.2)
-                        let is_target = active_sym == .Some(si)
-                        let is_rel = is_target || sym_in.contains(si) || sym_out.contains(si)
-                        let alpha = if !spotlight { 0.94 } else if is_rel { 0.98 } else { 0.14 }
-                        let owner_n = m.nodes[sat.owner]
-                        let col = if spotlight && is_rel && !is_target {
-                            if sym_in.contains(si) { col_rgb(0xFF3B56u32, 0.98) } else { col_rgb(0xE8C170u32, 0.98) }
-                        } else {
-                            marrow_cluster_ink(owner_n, sat.owner, sel_idx, alpha)
-                        }
-                        let pt = ui.canvas.Pt.new(sx, sy)
-                        ctx.ring(pt, r * 0.5, 0.0, 6.283185, 1.0, ui.canvas.StrokeStyle { width: r, ink: col })
-                        if sat.kind == "file" && (!spotlight || is_rel) {
-                            ctx.ring(pt, 0.9, 0.0, 6.283185, 1.0, ui.canvas.StrokeStyle { width: 1.5, ink: col_rgb(0x0A0A0Au32, 0.72) })
-                        }
-                        if is_target {
-                            // Rotating BLOOD crimson targeting reticle around the spotlighted symbol!
-                            let ret = ui.canvas.StrokeStyle {
-                                width: 1.6, ink: c_bone(),
-                                drift: ui.canvas.Drift.Spin { rad_per_s: 0.55 },
+                // Layer 1: ALL visible shattered symbol dots in <=100-dot static batches (<=200 strokes/canvas -> 0 drops!)
+                let sat_batches = (vis_sats.len() + 99u64) / 100u64
+                for bi in 0..sat_batches {
+                    let b_start = bi * 100u64
+                    let b_end = std.num.min(vis_sats.len(), b_start + 100u64)
+                    v.canvas_static("gal-sym-$bi", ui.Size { w: cw, h: ch }) { mut ctx =>
+                        for idx in b_start..b_end {
+                            let si = vis_sats[idx]
+                            let sat = m.satellites[si]
+                            let sx = ox + (sat.gx + px_f) * zf
+                            let sy = oy + (sat.gy + py_f) * zf
+                            let r = std.f32.clamp(sat.sr * (0.62 + zf * 0.36), 2.1, 8.0)
+                            let is_target = active_sym == .Some(si)
+                            let is_rel = is_target || sym_in.contains(si) || sym_out.contains(si)
+                            let alpha = if !spotlight { 0.94 } else if is_rel { 0.98 } else { 0.14 }
+                            let owner_n = m.nodes[sat.owner]
+                            let col = if spotlight && is_rel && !is_target {
+                                if sym_in.contains(si) { col_rgb(0xFF3B56u32, 0.98) } else { col_rgb(0xE8C170u32, 0.98) }
+                            } else {
+                                marrow_cluster_ink(owner_n, sat.owner, sel_idx, alpha)
                             }
-                            ctx.ring(pt, r + 4.5, 0.0, 1.25, 1.0, ret)
-                            ctx.ring(pt, r + 4.5, 2.09, 3.34, 1.0, ret)
-                            ctx.ring(pt, r + 4.5, 4.18, 5.43, 1.0, ret)
+                            let pt = ui.canvas.Pt.new(sx, sy)
+                            ctx.ring(pt, r * 0.5, 0.0, 6.283185, 1.0, ui.canvas.StrokeStyle { width: r, ink: col })
+                            if sat.kind == "file" && (!spotlight || is_rel) {
+                                ctx.ring(pt, 0.9, 0.0, 6.283185, 1.0, ui.canvas.StrokeStyle { width: 1.5, ink: col_rgb(0x0A0A0Au32, 0.72) })
+                            }
                         }
-                        drawn += 1
                     }
                 }
 
-                v.canvas("gal-sym-b", ui.Size { w: cw, h: ch }) { mut ctx, _t =>
-                    let seen = 0u64
-                    let drawn = 0u64
-                    for si in 0..m.satellites.len() {
-                        let sat = m.satellites[si]
-                        let sx = ox + (sat.gx + px_f) * zf
-                        let sy = oy + (sat.gy + py_f) * zf
-                        if sx < -18.0 || sy < -18.0 || sx > cw + 18.0 || sy > ch + 18.0 { continue }
-                        seen += 1
-                        if seen <= 210 { continue }
-                        if drawn >= 210 { break }
-                        let r = std.f32.clamp(sat.sr * (0.62 + zf * 0.36), 2.1, 8.2)
-                        let is_target = active_sym == .Some(si)
-                        let is_rel = is_target || sym_in.contains(si) || sym_out.contains(si)
-                        let alpha = if !spotlight { 0.94 } else if is_rel { 0.98 } else { 0.14 }
-                        let owner_n = m.nodes[sat.owner]
-                        let col = if spotlight && is_rel && !is_target {
-                            if sym_in.contains(si) { col_rgb(0xFF3B56u32, 0.98) } else { col_rgb(0xE8C170u32, 0.98) }
-                        } else {
-                            marrow_cluster_ink(owner_n, sat.owner, sel_idx, alpha)
-                        }
+                // Dedicated animated targeting reticle ONLY around the spotlighted symbol
+                if active_sym is .Some(tsi) {
+                    v.canvas("gal-reticle", ui.Size { w: cw, h: ch }) { mut ctx, _t =>
+                        let ts = m.satellites[tsi]
+                        let sx = ox + (ts.gx + px_f) * zf
+                        let sy = oy + (ts.gy + py_f) * zf
+                        let r = std.f32.clamp(ts.sr * (0.62 + zf * 0.36), 2.1, 8.0)
                         let pt = ui.canvas.Pt.new(sx, sy)
-                        ctx.ring(pt, r * 0.5, 0.0, 6.283185, 1.0, ui.canvas.StrokeStyle { width: r, ink: col })
-                        if sat.kind == "file" && (!spotlight || is_rel) {
-                            ctx.ring(pt, 0.9, 0.0, 6.283185, 1.0, ui.canvas.StrokeStyle { width: 1.5, ink: col_rgb(0x0A0A0Au32, 0.72) })
+                        let ret = ui.canvas.StrokeStyle {
+                            width: 1.6, ink: c_bone(),
+                            drift: ui.canvas.Drift.Spin { rad_per_s: 0.55 },
                         }
-                        if is_target {
-                            let ret = ui.canvas.StrokeStyle {
-                                width: 1.6, ink: c_bone(),
-                                drift: ui.canvas.Drift.Spin { rad_per_s: 0.55 },
-                            }
-                            ctx.ring(pt, r + 4.5, 0.0, 1.25, 1.0, ret)
-                            ctx.ring(pt, r + 4.5, 2.09, 3.34, 1.0, ret)
-                            ctx.ring(pt, r + 4.5, 4.18, 5.43, 1.0, ret)
-                        }
-                        drawn += 1
+                        ctx.ring(pt, r + 4.5, 0.0, 1.25, 1.0, ret)
+                        ctx.ring(pt, r + 4.5, 2.09, 3.34, 1.0, ret)
+                        ctx.ring(pt, r + 4.5, 4.18, 5.43, 1.0, ret)
                     }
                 }
 
-                // Layer 3: Cluster headers + clickable symbol hitboxes + crisp collision-free labels + BLOOD Spotlight card
+                // Layer 2: Exact AABB collision-guarded cluster headers + single-line symbol labels + hitboxes
                 let sym_hit = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(col_rgb(0xFF3B56u32, 0.18)), corners: ui.CornerShape.Circle })
-                let sym_lbl_hi = v.style(ui.Style { color: .Some(c_bone()), font: mono_font(10.5, true) })
-                let sym_lbl_md = v.style(ui.Style { color: .Some(c_bone_mid()), font: mono_font(10.0, false) })
-                let sym_lbl_lo = v.style(ui.Style { color: .Some(col_rgb(0x8A8680u32, 0.28)), font: mono_font(9.5, false) })
-                let cap_hdr_hi = v.style(ui.Style { color: .Some(c_crimson_hot()), font: mono_font(9.5, true) })
-                let cap_hdr_lo = v.style(ui.Style { color: .Some(col_rgb(0x8A8680u32, if spotlight { 0.25 } else { 0.72 })), font: mono_font(9.5, true) })
+                let f_hi = mono_font(10.5, true)
+                let f_md = mono_font(10.0, false)
+                let f_lo = mono_font(9.5, false)
+                let f_hdr = mono_font(9.5, true)
+                let sym_lbl_hi = v.style(ui.Style { color: .Some(c_bone()), font: f_hi })
+                let sym_lbl_md = v.style(ui.Style { color: .Some(c_bone_mid()), font: f_md })
+                let sym_lbl_lo = v.style(ui.Style { color: .Some(col_rgb(0x8A8680u32, 0.28)), font: f_lo })
+                let cap_hdr_hi = v.style(ui.Style { color: .Some(c_crimson_hot()), font: f_hdr })
+                let cap_hdr_lo = v.style(ui.Style { color: .Some(col_rgb(0x8A8680u32, if spotlight { 0.25 } else { 0.78 })), font: f_hdr })
 
-                let placed_x: Vec<f32> = []
-                let placed_y: Vec<f32> = []
+                let rx1: Vec<f32> = []
+                let ry1: Vec<f32> = []
+                let rx2: Vec<f32> = []
+                let ry2: Vec<f32> = []
 
-                // Render BLOOD-styled sharp 0px spotlight telemetry readout first (zero occlusion!)
+                // Reserve & draw BLOOD spotlight telemetry card first (zero occlusion!)
                 if active_sym is .Some(tsi) {
                     let ts = m.satellites[tsi]
                     let tsx = ox + (ts.gx + px_f) * zf
                     let tsy = oy + (ts.gy + py_f) * zf
-                    let tr = std.f32.clamp(ts.sr * (0.62 + zf * 0.36), 3.0, 8.2)
-                    let px_pill = std.f32.clamp(tsx + tr + 14.0, 16.0, cw - 390.0)
-                    let py_pill = std.f32.clamp(tsy - 16.0, 14.0, ch - 44.0)
-                    placed_x.push(px_pill); placed_y.push(py_pill)
-                    placed_x.push(px_pill + 115.0); placed_y.push(py_pill)
-                    placed_x.push(px_pill + 230.0); placed_y.push(py_pill)
-                    placed_x.push(px_pill + 345.0); placed_y.push(py_pill)
-                    placed_x.push(px_pill); placed_y.push(py_pill + 16.0)
-                    placed_x.push(px_pill + 115.0); placed_y.push(py_pill + 16.0)
-                    placed_x.push(px_pill + 230.0); placed_y.push(py_pill + 16.0)
-                    placed_x.push(px_pill + 345.0); placed_y.push(py_pill + 16.0)
-                    let links = ts.incoming + ts.outgoing
+                    let tr = std.f32.clamp(ts.sr * (0.62 + zf * 0.36), 3.0, 8.0)
+                    let pill_txt = "${ts.name}  ·  ${ts.incoming + ts.outgoing} links  ·  ${ts.outgoing} out  ·  ${ts.incoming} in  ·  ${file_title(ts.file)}#L${ts.line}"
+                    let pill_w = std.f32.clamp(v.measure_text(pill_txt, f_hi) + 92.0, 220.0, cw - 32.0)
+                    let px_pill = std.f32.clamp(tsx + tr + 14.0, 14.0, std.f32.max(14.0, cw - pill_w - 14.0))
+                    let py_pill = std.f32.clamp(tsy - 16.0, 12.0, ch - 42.0)
+                    rx1.push(px_pill - 4.0); ry1.push(py_pill - 4.0)
+                    rx2.push(px_pill + pill_w + 6.0); ry2.push(py_pill + 34.0)
                     let card_st = v.style(ui.Style {
                         bg: .Some(col_rgb(0x11100Fu32, 0.96)), border_w: 1.0, border: .Some(c_crimson()),
                         corners: ui.CornerShape.Sharp, pad: ui.Insets { left: 8.0, top: 5.0, right: 10.0, bottom: 5.0 },
@@ -1525,44 +1632,48 @@ priv fn draw_galaxy_map(s: AppState, mut v: ui.View<UiMsg>) {
                     v.col("sym-pill", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: px_pill, top: py_pill } }) { mut v =>
                         v.row("sp-in", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center, style: card_st }) { mut v =>
                             draw_ink_stamp(mut v, "sp-k", std.text.upper(ts.kind), c_crimson(), c_void())
-                            v.text("sp-n", "${ts.name}  ·  $links links  ·  ${ts.outgoing} out  ·  ${ts.incoming} in  ·  ${file_title(ts.file)}#L${ts.line}", sym_lbl_hi)
+                            v.text("sp-n", pill_txt, sym_lbl_hi)
                         }
                         v.on_click(UiMsg.ClearGalaxySym)
                     }
                 }
 
-                // Crisp minimal uppercase BLOOD cluster tags anchored cleanly above each visible shattered sphere
+                // Crisp centered uppercase BLOOD cluster headers above every visible shattered sphere
                 for ci in 0..m.nodes.len() {
                     let cn = m.nodes[ci]
                     let cx = ox + (cn.gx + px_f) * zf
-                    let cy = oy + (cn.gy + py_f) * zf - (cn.sphere_r * zf) - 18.0
-                    if cx < 24.0 || cy < 10.0 || cx > cw - 68.0 || cy > ch - 22.0 { continue }
-                    let hx = cx - 28.0
-                    let collides = for pi in 0..placed_x.len() {
-                        let dx = if hx > placed_x[pi] { hx - placed_x[pi] } else { placed_x[pi] - hx }
-                        let dy = if cy > placed_y[pi] { cy - placed_y[pi] } else { placed_y[pi] - cy }
-                        if dx < 92.0 && dy < 18.0 { break true }
+                    let cy = oy + (cn.gy + py_f) * zf - (cn.sphere_r * zf) - 20.0
+                    let htxt = "[ ${std.text.upper(trunc_galaxy_label(cn.capability, 20u64))} ]"
+                    let hw = std.f32.max(v.measure_text(htxt, f_hdr), htxt.len().to_f32() * 6.2) + 8.0
+                    let hx = std.f32.clamp(cx - hw * 0.5, 10.0, std.f32.max(10.0, cw - hw - 10.0))
+                    if cx < -10.0 || cy < 8.0 || cx > cw + 10.0 || cy > ch - 20.0 { continue }
+                    let x1 = hx - 4.0
+                    let y1 = cy - 3.0
+                    let x2 = hx + hw + 4.0
+                    let y2 = cy + 17.0
+                    let collides = for pi in 0..rx1.len() {
+                        if x1 < rx2[pi] && rx1[pi] < x2 && y1 < ry2[pi] && ry1[pi] < y2 { break true }
                     } else { false }
                     if collides { continue }
-                    placed_x.push(hx); placed_y.push(cy)
+                    rx1.push(x1); ry1.push(y1); rx2.push(x2); ry2.push(y2)
                     let hst = if ci == sel_idx && !spotlight { cap_hdr_hi } else { cap_hdr_lo }
                     v.col_at("chdr", ci, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: hx, top: cy } }) { mut v =>
-                        v.text("ct", "[ ${std.text.upper(cn.capability)} ]", hst)
+                        v.text("ct", htxt, hst)
                     }
                 }
 
-                // Visible clickable symbols + collision-guarded labels
+                // Clickable symbol hitboxes (up to 320 visible dots, prioritizing hubs & center)
                 let hit_count = 0u64
-                let lbl_count = 0u64
-                for si in 0..m.satellites.len() {
-                    let sat = m.satellites[si]
-                    let sx = ox + (sat.gx + px_f) * zf
-                    let sy = oy + (sat.gy + py_f) * zf
-                    if sx < 10.0 || sy < 10.0 || sx > cw - 10.0 || sy > ch - 10.0 { continue }
-                    let r = std.f32.clamp(sat.sr * (0.62 + zf * 0.36), 2.2, 8.2)
-                    let is_target = active_sym == .Some(si)
-                    let is_rel = is_target || sym_in.contains(si) || sym_out.contains(si)
-                    if hit_count < 140 {
+                for pass in 0u64..2u64 {
+                    for si in vis_sats {
+                        if hit_count >= 320 { break }
+                        let sat = m.satellites[si]
+                        let is_hub_sat = sat.kind == "file" || (sat.incoming + sat.outgoing) >= 2 || active_sym == .Some(si) || sym_in.contains(si) || sym_out.contains(si)
+                        if (pass == 0 && !is_hub_sat) || (pass == 1 && is_hub_sat) { continue }
+                        let sx = ox + (sat.gx + px_f) * zf
+                        let sy = oy + (sat.gy + py_f) * zf
+                        if sx < 8.0 || sy < 8.0 || sx > cw - 8.0 || sy > ch - 8.0 { continue }
+                        let r = std.f32.clamp(sat.sr * (0.62 + zf * 0.36), 2.2, 8.0)
                         let hs = std.f32.max(15.0, r * 2.2)
                         v.col_at("shit", si, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: sx - hs * 0.5, top: sy - hs * 0.5 } }) { mut v =>
                             v.rect("o", ui.Box { w: .Fixed { pt: hs }, h: .Fixed { pt: hs }, style: sym_hit })
@@ -1570,27 +1681,70 @@ priv fn draw_galaxy_map(s: AppState, mut v: ui.View<UiMsg>) {
                         }
                         hit_count += 1
                     }
-                    if is_target || lbl_count >= 28 { continue }
-                    let deg = sat.incoming + sat.outgoing
-                    let want = if spotlight { is_rel || (sat.owner == sel_idx && deg >= 3) } else { sat.kind == "file" || deg >= 3 || (sat.owner == sel_idx && deg >= 1) }
-                    if !want { continue }
-                    let lx = sx + r + 5.0
-                    let ly = sy - 7.0
-                    if lx > cw - 110.0 { continue }
-                    let collides = for pi in 0..placed_x.len() {
-                        let dx = if lx > placed_x[pi] { lx - placed_x[pi] } else { placed_x[pi] - lx }
-                        let dy = if ly > placed_y[pi] { ly - placed_y[pi] } else { placed_y[pi] - ly }
-                        if dx < 104.0 && dy < 17.0 { break true }
-                    } else { false }
-                    if collides { continue }
-                    placed_x.push(lx); placed_y.push(ly)
-                    let lst = if !spotlight { if sat.kind == "file" || deg >= 6 { sym_lbl_hi } else { sym_lbl_md } }
-                        else if is_rel { sym_lbl_hi } else { sym_lbl_lo }
-                    v.col_at("slbl", si, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: lx, top: ly } }) { mut v =>
-                        v.text("n", sat.name, lst)
-                        v.on_click(UiMsg.SelectGalaxySym(si))
+                }
+
+                // Two-pass fair per-cluster single-line non-wrapping labels with exact AABB guard!
+                // Pass 0 gives every visible sphere its primary anchor/hub label; Pass 1 fills top
+                // symbols fairly across visible spheres up to zoom-scaled per-cluster quota.
+                let lbl_per_c = Vec.filled<u64>(m.nodes.len(), 0u64)
+                let max_per_c = if spotlight { 8u64 } else if s.v.zoom >= 320 { 6u64 } else if s.v.zoom >= 220 { 4u64 } else { 2u64 }
+                let max_total_lbls = if s.v.zoom >= 300 { 44u64 } else { 34u64 }
+                let lbl_count = 0u64
+                let placed_sat: Set<u64> = Set.new()
+                for pass in 0u64..2u64 {
+                    for si in vis_sats {
+                        if lbl_count >= max_total_lbls { break }
+                        if active_sym == .Some(si) || placed_sat.contains(si) { continue }
+                        let sat = m.satellites[si]
+                        let ow = sat.owner
+                        if ow < lbl_per_c.len() {
+                            if pass == 0 && lbl_per_c[ow] >= 1 { continue }
+                            if lbl_per_c[ow] >= max_per_c { continue }
+                        }
+                        let deg = sat.incoming + sat.outgoing
+                        let is_rel = sym_in.contains(si) || sym_out.contains(si)
+                        let want = if spotlight {
+                            if pass == 0 { is_rel } else { is_rel || (ow == sel_idx && deg >= 2) }
+                        } else if pass == 0 {
+                            sat.kind == "file" || deg >= 4
+                        } else {
+                            sat.kind == "file" || deg >= 2 || (ow == sel_idx && deg >= 1) || s.v.zoom >= 300
+                        }
+                        if !want { continue }
+                        let sx = ox + (sat.gx + px_f) * zf
+                        let sy = oy + (sat.gy + py_f) * zf
+                        if sx < 14.0 || sy < 14.0 || sx > cw - 14.0 || sy > ch - 18.0 { continue }
+                        let r = std.f32.clamp(sat.sr * (0.62 + zf * 0.36), 2.2, 8.0)
+                        let disp = trunc_galaxy_label(sat.name, 22u64)
+                        let is_hi = if !spotlight { sat.kind == "file" || deg >= 6 } else { is_rel }
+                        let lfont = if is_hi { f_hi } else if !spotlight { f_md } else { f_lo }
+                        let lw = std.f32.max(v.measure_text(disp, lfont), disp.len().to_f32() * 6.4) + 8.0
+                        // Flip label to LEFT of dot if right side would clip or squeeze-wrap against edge!
+                        let lx = sx + r + 5.0
+                        if lx + lw > cw - 10.0 {
+                            lx = sx - r - 5.0 - lw
+                        }
+                        if lx < 8.0 || lx + lw > cw - 8.0 { continue }
+                        let ly = sy - 7.0
+                        let x1 = lx - 4.0
+                        let y1 = ly - 3.0
+                        let x2 = lx + lw + 4.0
+                        let y2 = ly + 17.0
+                        let collides = for pi in 0..rx1.len() {
+                            if x1 < rx2[pi] && rx1[pi] < x2 && y1 < ry2[pi] && ry1[pi] < y2 { break true }
+                        } else { false }
+                        if collides { continue }
+                        rx1.push(x1); ry1.push(y1); rx2.push(x2); ry2.push(y2)
+                        let _ = placed_sat.insert(si)
+                        if ow < lbl_per_c.len() { lbl_per_c[ow] += 1 }
+                        let lst = if !spotlight { if is_hi { sym_lbl_hi } else { sym_lbl_md } }
+                            else if is_rel { sym_lbl_hi } else { sym_lbl_lo }
+                        v.col_at("slbl", si, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: lx, top: ly } }) { mut v =>
+                            v.text("n", disp, lst)
+                            v.on_click(UiMsg.SelectGalaxySym(si))
+                        }
+                        lbl_count += 1
                     }
-                    lbl_count += 1
                 }
             }
         }
@@ -1608,7 +1762,7 @@ priv fn draw_galaxy_map(s: AppState, mut v: ui.View<UiMsg>) {
         // Bottom live LOD inspector bar
         v.rect("gb-r", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
         v.row("gb-foot", ui.Box {
-            w: .Fill, h: .Fixed { pt: 46.0 }, align: .Center, justify: .SpaceBetween,
+            w: .Fill, h: .Fixed { pt: 46.0 }, gap: 16.0, align: .Center, justify: .SpaceBetween,
             pad: ui.Insets { left: 18.0, top: 0.0, right: 18.0, bottom: 0.0 },
             style: v.style(ui.Style { bg: .Some(c_panel()) }),
         }) { mut v =>
@@ -1616,18 +1770,18 @@ priv fn draw_galaxy_map(s: AppState, mut v: ui.View<UiMsg>) {
                 let ts = m.satellites[tsi]
                 v.row("fl", ui.Box { w: .Hug, h: .Fill, gap: 10.0, align: .Center }) { mut v =>
                     draw_ink_stamp(mut v, "s-st", std.text.upper(ts.kind), c_crimson(), c_void())
-                    v.text("p", "${ts.name}   ·   ${ts.file}#L${ts.line}", lbl_bone)
-                    v.text("m", "${ts.incoming} in (crimson)  ·  ${ts.outgoing} out (gold)", lbl_amber)
+                    v.text("p", "${trunc_galaxy_label(ts.name, 26u64)}  ·  ${short_path(ts.file)}#L${ts.line}", lbl_bone)
+                    v.text("m", "${ts.incoming} in · ${ts.outgoing} out", lbl_amber)
                 }
-                v.text("dr", "Esc or click again to clear spotlight", lbl_stone)
+                v.text("dr", "Esc or click to clear", lbl_stone)
             } else if sel_idx < m.nodes.len() {
                 let sel = m.nodes[sel_idx]
                 v.row("fl", ui.Box { w: .Hug, h: .Fill, gap: 10.0, align: .Center }) { mut v =>
                     draw_ink_stamp(mut v, "s-st", std.text.upper(sel.status), if sel.status == "canonical" { c_bone() } else { c_crimson() }, c_void())
-                    v.text("p", "${sel.capability}  ->  ${sel.path}", lbl_bone)
+                    v.text("p", "${sel.capability} -> ${short_path(sel.path)}", lbl_bone)
                     v.text("m", "${sel.symbols} sym · ${sel.incoming} in · ${sel.outgoing} out", lbl_amber)
                 }
-                v.text("dr", if shattered { "Click any symbol for call rays · Wheel out for Macro" } else { "Click any dot or scroll past 145% to shatter sphere" }, lbl_stone)
+                v.text("dr", if shattered { "Click symbol for rays · Wheel out for Macro" } else { "Click dot or scroll past 145% to shatter" }, lbl_stone)
             }
         }
     }
@@ -2246,7 +2400,7 @@ pub fn notebook(project: LocalProject) -> bool
         }
     }
     let state = AppState { project:project.clone(),workspace:move workspace,monitor:move monitor,v:move v,book:move book,projects:move projects }
-    reload_state(mut state,false)
+    finish_state_sync(mut state,"",true)
     select_best_hub(mut state)
     if (project.start_view == "galaxy-shatter" || project.start_view == "galaxy-symbol") && !state.workspace.arch_map.nodes.is_empty() && !state.v.rows.is_empty() {
         let want = state.book.results[state.v.rows[state.v.selected]].id

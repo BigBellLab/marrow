@@ -86,3 +86,101 @@ test "assign_graph_tiers handles mutual cycles and isolated docs workspaces clea
     assert nodes[1].tier >= 1 && nodes[1].tier <= 2
     assert nodes[2].tier >= 1 && nodes[2].tier <= 2
 }
+
+test "galaxy allocates proportional budgets across all 48 clusters with zero empty spheres and clean spacing" {
+    let d = "123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0"
+    let units: Vec<ParsedUnit> = []
+    let paths: Vec<Node> = []
+    // Build 48 capabilities with 30 functions each (1,440 symbols > old 960 global cap)
+    for ci in 0u64..48u64 {
+        let cname = if ci < 10 { "mod0$ci" } else { "mod$ci" }
+        let fpath = "src/$cname.ts"
+        let src = ""
+        if ci > 0 {
+            let prev = if ci - 1 < 10 { "mod0${ci - 1}" } else { "mod${ci - 1}" }
+            src.push("import { fn0 } from './$prev'\n")
+        }
+        for fi in 0u64..30u64 {
+            if ci > 0 && fi == 0 {
+                src.push("export function fn$fi() { return fn0() }\n")
+            } else {
+                src.push("export function fn$fi() { return $fi }\n")
+            }
+        }
+        units.push(parse_unit(fpath, d, src)?)
+        paths.push(Node { path: fpath, state: "source", identity: "1-${ci + 1}", digest: d.clone(), size: 800, lines: 32 })
+    }
+    let g = link_units(units)?
+    let tree = Tree { schema: 1, project: "Big48", root: "1-1", repositories: [], paths: move paths }
+    let m = build_arch_map("Big48", tree, g)
+    assert m.nodes.len() == 48
+    let sat_counts = Vec.filled<u64>(48u64, 0u64)
+    let intra_counts = Vec.filled<u64>(48u64, 0u64)
+    for sat in m.satellites { sat_counts[sat.owner] += 1 }
+    for se in m.sym_edges {
+        if !se.cross { intra_counts[m.satellites[se.from].owner] += 1 }
+    }
+    // Every single cluster (including 33..47) must be populated with nodes and intra-cluster spokes!
+    for ci in 0u64..48u64 {
+        assert sat_counts[ci] >= 10
+        assert intra_counts[ci] >= 9
+    }
+    // Every sphere pair must maintain >= 20 world units of separation between outer rims
+    for i in 0u64..48u64 {
+        for j in (i + 1)..48u64 {
+            let dx = m.nodes[i].gx - m.nodes[j].gx
+            let dy = m.nodes[i].gy - m.nodes[j].gy
+            let dist = std.f32.sqrt(dx * dx + dy * dy)
+            assert dist >= m.nodes[i].sphere_r + m.nodes[j].sphere_r + 20.0
+        }
+    }
+}
+
+test "galaxy deduplicates mirror files, repeated symbols, and disambiguates colliding basenames" {
+    let d1 = "123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0"
+    let d2 = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+    let body = "export function saveState(){ return 1 }\nexport function wire(){ el.addEventListener('input', saveState); el.addEventListener('input', saveState) }\n"
+    let p1 = "frontend/src/ui/pdf/persistence.js"
+    let p2 = "static/js/ui/pdf/persistence.js"
+    let p3 = "frontend/src/ui/app/persistence.js"
+    let p4 = "static/js/ui/app/persistence.js"
+    let u1 = parse_unit(p1, d1, body)?
+    let u2 = parse_unit(p2, d2, body)?
+    let u3 = parse_unit(p3, d1, "export function appSave(){ return 2 }\n")?
+    let u4 = parse_unit(p4, d2, "export function appSave(){ return 2 }\n")?
+    let g = link_units([u1, u2, u3, u4])?
+    let tree = Tree { schema: 1, project: "Mirror", root: "1-1", repositories: [], paths: [
+        Node { path: p1.clone(), state: "source", identity: "1-1", digest: d1.clone(), size: 120, lines: 2 },
+        Node { path: p2.clone(), state: "source", identity: "1-2", digest: d2.clone(), size: 120, lines: 2 },
+        Node { path: p3.clone(), state: "source", identity: "1-3", digest: d1.clone(), size: 60, lines: 1 },
+        Node { path: p4.clone(), state: "source", identity: "1-4", digest: d2.clone(), size: 60, lines: 1 },
+    ] }
+    let m = build_arch_map("Mirror", tree, g)
+    assert m.nodes.len() == 1
+    let seen: Set<str> = Set.new()
+    for sat in m.satellites {
+        let key = "${sat.kind}:${sat.name}"
+        assert seen.insert(move key)
+    }
+    assert trunc_galaxy_label("shortName", 22u64) == "shortName"
+    assert trunc_galaxy_label("_setDocumentHistoryControlState", 22u64).len() <= 25
+    assert trunc_galaxy_label("_setDocumentHistoryControlState", 22u64).ends_with("…")
+}
+
+test "rail paging and empty-filter fast path stay bounded on large result sets" {
+    let rows: Vec<Finding> = []
+    for i in 0u64..350u64 {
+        rows.push(Finding { id: "sym-$i", topic: "Code", kind: "function", status: "source",
+            title: "fn_$i", summary: "ok", byline: "a.ts", replaces: "", depends: [], issues: [], locators: [] })
+    }
+    let book = Answer { project: "Large", revision: "r1", trust: "ok", results: move rows, omitted: [] }
+    let nb = Notebook { rows: [] }
+    find_notes(mut nb, book)
+    assert nb.rows.len() == 350 && nb.offset == 0 && nb.selected == 0
+    nb.selected = 250
+    sync_rail_offset(mut nb)
+    assert nb.offset == 240
+    nb.selected = 5
+    sync_rail_offset(mut nb)
+    assert nb.offset == 0
+}
